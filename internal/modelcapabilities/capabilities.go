@@ -20,6 +20,8 @@ type Capability struct {
 	EffortPath          EffortPath `json:"effort_path,omitempty"`
 	EffortLevels        []string   `json:"effort_levels,omitempty"`
 	DefaultEffort       string     `json:"default_effort,omitempty"`
+	ThinkingTypes       []string   `json:"thinking_types,omitempty"`
+	DefaultThinkingType string     `json:"default_thinking_type,omitempty"`
 	InputTokenLimit     int64      `json:"input_token_limit,omitempty"`
 	SupportsMaxTokens   bool       `json:"supports_max_tokens,omitempty"`
 	MinimumOutputTokens int64      `json:"minimum_output_tokens,omitempty"`
@@ -75,6 +77,23 @@ func (c Capability) SupportsEffort(effort string) bool {
 	return false
 }
 
+func (c Capability) SupportsThinkingType(kind string) bool {
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	if kind == "" {
+		return false
+	}
+	for _, allowed := range c.ThinkingTypes {
+		if allowed == kind {
+			return true
+		}
+	}
+	return false
+}
+
+func (c Capability) CanDisableThinking() bool {
+	return c.SupportsEffort("none") || c.SupportsThinkingType("disabled")
+}
+
 // effortRank orders the effort labels CPA can hand a plugin from cheapest to
 // most expensive. Kiro schemas enumerate a subset of these names.
 var effortRank = []string{"minimal", "low", "medium", "high", "xhigh", "max"}
@@ -111,10 +130,16 @@ func effortIndex(level string) int {
 func (c Capability) ResolveEffort(requested string) (effort string, note string) {
 	requested = strings.ToLower(strings.TrimSpace(requested))
 	switch requested {
+	case "off", "disabled":
+		requested = "none"
+	case "standard":
+		requested = "medium"
+	}
+	switch requested {
 	case "":
 		return "", ""
 	case "none":
-		if c.SupportsEffort("none") {
+		if c.CanDisableThinking() {
 			return "none", ""
 		}
 		return "", ""
@@ -156,7 +181,19 @@ func (c Capability) ResolveEffort(requested string) (effort string, note string)
 
 func (c Capability) AdditionalFields(effort string) map[string]any {
 	effort = strings.ToLower(strings.TrimSpace(effort))
-	if c.EffortPath == EffortPathNone || effort == "" {
+	if effort == "" {
+		return nil
+	}
+	if effort == "none" {
+		if c.EffortPath != EffortPathNone && c.SupportsEffort("none") {
+			return map[string]any{string(c.EffortPath): map[string]any{"effort": "none"}}
+		}
+		if c.SupportsThinkingType("disabled") {
+			return map[string]any{"thinking": map[string]any{"type": "disabled"}}
+		}
+		return nil
+	}
+	if c.EffortPath == EffortPathNone {
 		return nil
 	}
 	return map[string]any{string(c.EffortPath): map[string]any{"effort": effort}}
@@ -224,6 +261,14 @@ func Parse(modelID string, schema json.RawMessage) Capability {
 		capability.SupportsMaxTokens = true
 		capability.MinimumOutputTokens = integerValue(maxTokens["minimum"])
 		capability.MaximumOutputTokens = integerValue(maxTokens["maximum"])
+	}
+	if thinkingType, ok := nestedObject(root, "properties", "thinking", "properties", "type"); ok {
+		if types := stringSlice(thinkingType["enum"]); len(types) > 0 {
+			capability.ThinkingTypes = types
+			if value, ok := thinkingType["default"].(string); ok && capability.SupportsThinkingType(value) {
+				capability.DefaultThinkingType = strings.ToLower(strings.TrimSpace(value))
+			}
+		}
 	}
 	return capability
 }
@@ -306,6 +351,13 @@ func ForAuth(authID, modelID string) (Capability, bool) {
 	return capability, ok
 }
 
+func HasAuth(authID string) bool {
+	registry.RLock()
+	_, ok := registry.byAuth[strings.TrimSpace(authID)]
+	registry.RUnlock()
+	return ok
+}
+
 func Snapshot() []Capability {
 	registry.RLock()
 	defer registry.RUnlock()
@@ -330,6 +382,10 @@ func Snapshot() []Capability {
 				current.EffortPath = EffortPathNone
 				current.EffortLevels = nil
 				current.DefaultEffort = ""
+			}
+			current.ThinkingTypes = intersectLevels(current.ThinkingTypes, next.ThinkingTypes)
+			if !current.SupportsThinkingType(current.DefaultThinkingType) {
+				current.DefaultThinkingType = ""
 			}
 			current.InputTokenLimit = minimumPositive(current.InputTokenLimit, next.InputTokenLimit)
 			// Observation unions while support intersects: one credential having

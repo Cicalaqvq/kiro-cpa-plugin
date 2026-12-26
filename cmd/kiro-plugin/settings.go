@@ -47,14 +47,18 @@ func (s pluginSettingsData) normalized() pluginSettingsData {
 	return s
 }
 
-// normalizeLoginBaseURL reduces a configured sign-in base to scheme and host.
-// It reports false for a value it had to drop: anything but an http(s) origin,
-// because a path, query, fragment or credentials would end up in front of the
-// page path or in a link the user copies around.
+// normalizeLoginBaseURL reduces a configured sign-in base to scheme and host,
+// or "relative" when the operator explicitly opts into a relative sign-in link.
+// It reports false for a value it had to drop: anything else, because a path,
+// query, fragment or credentials would end up in front of the page path or in a
+// link the user copies around.
 func normalizeLoginBaseURL(raw string) (string, bool) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return "", true
+	}
+	if strings.EqualFold(raw, "relative") {
+		return "relative", true
 	}
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil ||
@@ -81,6 +85,6 @@ func pluginConfigFields() []pluginapi.ConfigField {
 		{Name: "min_token_interval", Type: pluginapi.ConfigFieldTypeString, Description: "Minimum delay between requests for one credential. Default: 1s."},
 		{Name: "max_token_interval", Type: pluginapi.ConfigFieldTypeString, Description: "Maximum jittered delay between requests for one credential. Default: 2s."},
 		{Name: "suspend_cooldown", Type: pluginapi.ConfigFieldTypeString, Description: "How long a credential stays out of rotation after Kiro reports it suspended. Default: 1h."},
-		{Name: "login_base_url", Type: pluginapi.ConfigFieldTypeString, Description: "Scheme and host the sign-in link starts with, for clients that open it outside this CPA's Management Center (EasyCLIProxyAPI: http://127.0.0.1:<port>). Default: empty, a link relative to the Management Center."},
+		{Name: "login_base_url", Type: pluginapi.ConfigFieldTypeString, Description: "Scheme and host the sign-in link starts with (for example https://cpa.example.com), or 'relative' to emit a path relative to the Management Center. Default: empty, uses the origin of the host callback URL."},
 	}
 }

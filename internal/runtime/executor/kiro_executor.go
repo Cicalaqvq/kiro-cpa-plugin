@@ -456,12 +456,14 @@ func prepareModelCapability(auth *cliproxyauth.Auth, modelID string, payload []b
 	}
 	opts.Metadata["_kiro_auth_id"] = authID
 	requested, _ := opts.Metadata[cliproxyexecutor.ReasoningEffortMetadataKey].(string)
-	if requested == "" && opts.SourceFormat.String() == "claude" {
-		// CPA before 8.0.42 resolves the effort metadata from reasoning_effort,
-		// reasoning.effort, thinking budgets and model suffixes, but not from an
-		// Anthropic request's own output_config.effort, so that level never
-		// reached Kiro. The host's value still wins whenever it set one.
-		requested = gjson.GetBytes(payload, "output_config.effort").String()
+	requested = strings.TrimSpace(requested)
+	bodyEffort := extractRequestBodyEffort(opts.SourceFormat.String(), payload, opts.OriginalRequest)
+	if requested == "" {
+		requested = bodyEffort
+	} else if strings.EqualFold(requested, "auto") && bodyEffort != "" && !strings.EqualFold(bodyEffort, "auto") {
+		// Older CPA versions report thinking:{type:"adaptive"} as "auto" without
+		// reading output_config.effort or mid-conversation effort directives.
+		requested = bodyEffort
 	}
 	// Reasoning effort is an optional enrichment, so a request is never refused
 	// over it: the effort is fitted to what the selected account's schema for
@@ -483,6 +485,167 @@ func prepareModelCapability(auth *cliproxyauth.Auth, modelID string, payload []b
 	// keeps every input protocol on the same transport contract without changing
 	// the client-visible request.
 	return nil
+}
+
+func extractRequestBodyEffort(sourceFormat string, payload, originalRequest []byte) string {
+	switch strings.ToLower(strings.TrimSpace(sourceFormat)) {
+	case "claude":
+		body := payload
+		if len(bytes.TrimSpace(body)) == 0 {
+			body = originalRequest
+		}
+		return extractClaudeBodyEffort(body)
+	case "openai":
+		body := payload
+		if len(bytes.TrimSpace(body)) == 0 {
+			body = originalRequest
+		}
+		return extractOpenAIBodyEffort(body)
+	case "openai-response":
+		if len(bytes.TrimSpace(originalRequest)) > 0 {
+			if effort := extractResponsesBodyEffort(originalRequest); effort != "" {
+				return effort
+			}
+		}
+		return extractResponsesBodyEffort(payload)
+	default:
+		return ""
+	}
+}
+
+func extractClaudeBodyEffort(body []byte) string {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return ""
+	}
+	thinkingType := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "thinking.type").String()))
+	if thinkingType == "disabled" || thinkingType == "between_tools" {
+		return "none"
+	}
+	// Claude Code mid-conversation-output-config directives place the turn's
+	// effort on the last role="system" message while keeping top-level
+	// output_config.effort frozen for prompt caching.
+	var directiveEffort string
+	for _, msg := range gjson.GetBytes(body, "messages").Array() {
+		if !strings.EqualFold(strings.TrimSpace(msg.Get("role").String()), "system") {
+			continue
+		}
+		if val := msg.Get("output_config.effort"); val.Type == gjson.String {
+			if normalized := strings.ToLower(strings.TrimSpace(val.String())); normalized != "" {
+				directiveEffort = normalized
+			}
+		}
+	}
+	if directiveEffort != "" {
+		return directiveEffort
+	}
+	if val := gjson.GetBytes(body, "output_config.effort"); val.Type == gjson.String {
+		if normalized := strings.ToLower(strings.TrimSpace(val.String())); normalized != "" {
+			return normalized
+		}
+	}
+	if thinkingType == "" || thinkingType == "enabled" {
+		if budget := gjson.GetBytes(body, "thinking.budget_tokens"); budget.Type == gjson.Number {
+			if level := budgetTokensToEffort(budget.Int()); level != "" {
+				return level
+			}
+		}
+	}
+	if thinkingType == "adaptive" || thinkingType == "enabled" {
+		return "auto"
+	}
+	return ""
+}
+
+func extractOpenAIBodyEffort(body []byte) string {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return ""
+	}
+	for _, path := range []string{"reasoning_effort", "reasoning.effort"} {
+		if val := gjson.GetBytes(body, path); val.Type == gjson.String {
+			if normalized := strings.ToLower(strings.TrimSpace(val.String())); normalized != "" {
+				return normalized
+			}
+		}
+	}
+	return ""
+}
+
+func extractResponsesBodyEffort(body []byte) string {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return ""
+	}
+	var updateEffort string
+	for _, item := range gjson.GetBytes(body, "input").Array() {
+		if !strings.EqualFold(strings.TrimSpace(item.Get("type").String()), "configuration_update") {
+			continue
+		}
+		for _, path := range []string{"reasoning.effort", "reasoning_effort"} {
+			if val := item.Get(path); val.Type == gjson.String {
+				if normalized := strings.ToLower(strings.TrimSpace(val.String())); normalized != "" {
+					updateEffort = normalized
+					break
+				}
+			}
+		}
+	}
+	if updateEffort != "" {
+		return updateEffort
+	}
+	for _, path := range []string{"reasoning.effort", "reasoning_effort"} {
+		if val := gjson.GetBytes(body, path); val.Type == gjson.String {
+			if normalized := strings.ToLower(strings.TrimSpace(val.String())); normalized != "" {
+				return normalized
+			}
+		}
+	}
+	return ""
+}
+
+func budgetTokensToEffort(budget int64) string {
+	switch {
+	case budget < -1:
+		return ""
+	case budget == -1:
+		return "auto"
+	case budget == 0:
+		return "none"
+	case budget <= 512:
+		return "minimal"
+	case budget <= 1024:
+		return "low"
+	case budget <= 8192:
+		return "medium"
+	case budget <= 24576:
+		return "high"
+	case budget <= 32768:
+		return "xhigh"
+	default:
+		return "max"
+	}
+}
+
+func applyModelSuffixEffort(model string, opts *cliproxyexecutor.Options) {
+	if opts == nil {
+		return
+	}
+	if existing, _ := opts.Metadata[cliproxyexecutor.ReasoningEffortMetadataKey].(string); strings.TrimSpace(existing) != "" {
+		return
+	}
+	_, suffix := stripModelSuffixes(model)
+	suffix = strings.TrimSpace(suffix)
+	if suffix == "" {
+		return
+	}
+	if budget, err := strconv.ParseInt(suffix, 10, 64); err == nil {
+		suffix = budgetTokensToEffort(budget)
+	}
+	if suffix == "" {
+		return
+	}
+	if opts.Metadata == nil {
+		opts.Metadata = make(map[string]any)
+	}
+	opts.Metadata[cliproxyexecutor.ReasoningEffortMetadataKey] = suffix
 }
 
 // NewKiroExecutor creates a new Kiro executor instance.
@@ -713,6 +876,7 @@ func (e *KiroExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req
 	}
 
 	kiroModelID := e.mapModelToKiro(req.Model)
+	applyModelSuffixEffort(req.Model, &opts)
 	if err := prepareModelCapability(auth, kiroModelID, req.Payload, &opts); err != nil {
 		return resp, err
 	}
@@ -978,6 +1142,7 @@ func (e *KiroExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 	}
 
 	kiroModelID := e.mapModelToKiro(req.Model)
+	applyModelSuffixEffort(req.Model, &opts)
 	if err := prepareModelCapability(auth, kiroModelID, req.Payload, &opts); err != nil {
 		return nil, err
 	}
@@ -1281,15 +1446,36 @@ func effectiveGenerateProfileARN(auth *cliproxyauth.Auth, profileArn string) str
 	}
 }
 
-// mapModelToKiro returns the exact model advertised by Kiro. The CLIProxyAPI
-// may append a thinking suffix for model selection; that suffix is transport
-// metadata and is not part of the upstream model ID.
+// mapModelToKiro returns the exact model advertised by Kiro. Clients and
+// CLIProxyAPI may append a thinking suffix like (high) or a 1M context tag
+// like [1m]; those are transport metadata and are not part of the upstream
+// model ID.
 func (e *KiroExecutor) mapModelToKiro(model string) string {
+	base, _ := stripModelSuffixes(model)
+	return base
+}
+
+func stripModelSuffixes(model string) (string, string) {
 	model = strings.TrimSpace(model)
-	if open := strings.LastIndexByte(model, '('); open > 0 && strings.HasSuffix(model, ")") {
-		model = strings.TrimSpace(model[:open])
+	model = strings.TrimPrefix(model, "kiro/")
+	var effortSuffix string
+	for {
+		trimmed := strings.TrimSpace(model)
+		if open := strings.LastIndexByte(trimmed, '('); open > 0 && strings.HasSuffix(trimmed, ")") {
+			if effortSuffix == "" {
+				effortSuffix = strings.TrimSpace(trimmed[open+1 : len(trimmed)-1])
+			}
+			model = strings.TrimSpace(trimmed[:open])
+			continue
+		}
+		lower := strings.ToLower(trimmed)
+		if strings.HasSuffix(lower, "[1m]") {
+			model = strings.TrimSpace(trimmed[:len(trimmed)-4])
+			continue
+		}
+		break
 	}
-	return strings.TrimPrefix(model, "kiro/")
+	return strings.TrimPrefix(strings.TrimSpace(model), "kiro/"), effortSuffix
 }
 
 // EventStreamError represents an Event Stream processing error

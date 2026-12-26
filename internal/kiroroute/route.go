@@ -119,6 +119,12 @@ var runtimeHosts = map[string]string{
 	"us-isof-east-1":  "https://kiro-runtime.us-isof-east-1.csp.hci.ic.gov",
 }
 
+// Public profile ARNs that Kiro clients send for profile-less login types.
+const (
+	PublicBuilderIDProfileARN = "arn:aws:codewhisperer:us-east-1:638616132270:profile/AAAACCCCXXXX"
+	PublicSocialProfileARN    = "arn:aws:codewhisperer:us-east-1:699475941385:profile/EHGA3GRVQMUK"
+)
+
 // DefaultRegion is used when a credential names no region Kiro serves.
 const DefaultRegion = "us-east-1"
 
@@ -360,6 +366,17 @@ func (a Account) MetadataURL(op Operation) (string, error) {
 	default:
 		return "", fmt.Errorf("kiroroute: unknown surface %q", a.MetadataSurface)
 	}
+}
+
+// ControlPlaneBaseURL returns the base URL of Kiro's control plane in the
+// credential's resolved region, used by Bearer JSON-RPC operations such as
+// KiroControlPlaneBearerService.ListAvailableModels.
+func (a Account) ControlPlaneBaseURL() (string, error) {
+	host, ok := controlPlaneHosts[a.Region]
+	if !ok {
+		return "", fmt.Errorf("kiroroute: no Kiro control plane in region %q", a.Region)
+	}
+	return host, nil
 }
 
 // RuntimeURL builds the generateAssistantResponse URL. Amazon Q API keys are

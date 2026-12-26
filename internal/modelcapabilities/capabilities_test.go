@@ -212,3 +212,53 @@ func TestSnapshotUnionsSchemaObservation(t *testing.T) {
 	}
 	t.Fatal("model m disappeared from the snapshot")
 }
+
+func TestParseThinkingTypesAndDisableField(t *testing.T) {
+	schema := json.RawMessage(`{"properties":{"output_config":{"properties":{"effort":{"type":"string","enum":["low","medium","high","max"],"default":"medium"}}},"thinking":{"properties":{"type":{"enum":["adaptive","disabled"],"default":"adaptive"}}}}}`)
+	got := Parse("claude-opus-4.5", schema)
+	wantTypes := []string{"adaptive", "disabled"}
+	if !reflect.DeepEqual(got.ThinkingTypes, wantTypes) || got.DefaultThinkingType != "adaptive" {
+		t.Fatalf("thinking types = %#v default = %q", got.ThinkingTypes, got.DefaultThinkingType)
+	}
+	if !got.CanDisableThinking() {
+		t.Fatal("expected CanDisableThinking to be true when thinking.type allows disabled")
+	}
+	for _, alias := range []string{"none", "off", "disabled"} {
+		resolved, note := got.ResolveEffort(alias)
+		if resolved != "none" || note != "" {
+			t.Fatalf("ResolveEffort(%q) = (%q, %q), want (none, '')", alias, resolved, note)
+		}
+	}
+	if resolved, note := got.ResolveEffort("standard"); resolved != "medium" || note != "" {
+		t.Fatalf("ResolveEffort(standard) = (%q, %q), want (medium, '')", resolved, note)
+	}
+	wantDisabled := map[string]any{"thinking": map[string]any{"type": "disabled"}}
+	if fields := got.AdditionalFields("none"); !reflect.DeepEqual(fields, wantDisabled) {
+		t.Fatalf("AdditionalFields(none) = %#v, want %#v", fields, wantDisabled)
+	}
+}
+
+func TestSnapshotIntersectsThinkingTypesAndHasAuth(t *testing.T) {
+	forgetAuth(t, "auth-think-a", "auth-think-b")
+	if HasAuth("auth-think-a") {
+		t.Fatal("HasAuth reported true before registration")
+	}
+	ReplaceForAuth("auth-think-a", []Capability{{ModelID: "m", ThinkingTypes: []string{"adaptive", "disabled"}, DefaultThinkingType: "adaptive"}})
+	ReplaceForAuth("auth-think-b", []Capability{{ModelID: "m", ThinkingTypes: []string{"disabled"}, DefaultThinkingType: "disabled"}})
+	if !HasAuth("auth-think-a") {
+		t.Fatal("HasAuth reported false after registration")
+	}
+	for _, capability := range Snapshot() {
+		if capability.ModelID != "m" {
+			continue
+		}
+		if !reflect.DeepEqual(capability.ThinkingTypes, []string{"disabled"}) {
+			t.Fatalf("ThinkingTypes = %#v, want [disabled]", capability.ThinkingTypes)
+		}
+		if capability.DefaultThinkingType != "" {
+			t.Fatalf("DefaultThinkingType = %q, want empty after mismatch", capability.DefaultThinkingType)
+		}
+		return
+	}
+	t.Fatal("model m disappeared from the snapshot")
+}

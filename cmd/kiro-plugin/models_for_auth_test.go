@@ -12,6 +12,7 @@ import (
 	"time"
 
 	kiroauth "github.com/nguyenha935/kiro-cpa-plugin/internal/auth/kiro"
+	"github.com/nguyenha935/kiro-cpa-plugin/internal/modelcapabilities"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
 )
@@ -346,5 +347,90 @@ func TestReloginReplacesEveryCredentialFieldOfTheOldFile(t *testing.T) {
 	}
 	if saved["note"] != "operator@example.com" {
 		t.Fatalf("the operator's note was lost: %v", saved["note"])
+	}
+}
+
+func TestModelsResponseExposes1MContextLengthAndThinkingSupport(t *testing.T) {
+	catalogJSON := `{"models":[{"modelId":"claude-sonnet-5.6","modelName":"Claude Sonnet 5.6","tokenLimits":{"maxInputTokens":1000000,"maxOutputTokens":128000},"additionalModelRequestFieldsSchema":{"properties":{"output_config":{"properties":{"effort":{"type":"string","enum":["low","medium","high","xhigh","max"],"default":"medium"}}},"thinking":{"properties":{"type":{"enum":["adaptive","disabled"],"default":"adaptive"}}},"max_tokens":{"type":"integer","minimum":1024,"maximum":128000}}}}]}`
+	stubCatalog(t, func(*http.Request) (*http.Response, error) {
+		return catalogResponse(http.StatusOK, catalogJSON), nil
+	})
+	resp, err := modelsForAuth(t, credential(t, "access", time.Now().Add(30*time.Minute), false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Models) != 1 {
+		t.Fatalf("models = %d, want 1", len(resp.Models))
+	}
+	model := resp.Models[0]
+	if model.ContextLength != 1000000 || model.InputTokenLimit != 1000000 {
+		t.Fatalf("context/input = %d/%d, want 1000000/1000000", model.ContextLength, model.InputTokenLimit)
+	}
+	if model.MaxCompletionTokens != 128000 || model.OutputTokenLimit != 128000 {
+		t.Fatalf("max_completion/output = %d/%d, want 128000/128000", model.MaxCompletionTokens, model.OutputTokenLimit)
+	}
+	if model.Thinking == nil || !model.Thinking.ZeroAllowed || !model.Thinking.DynamicAllowed || len(model.Thinking.Levels) != 5 {
+		t.Fatalf("thinking = %#v, want ZeroAllowed=true DynamicAllowed=true with 5 levels", model.Thinking)
+	}
+	joinedParams := strings.Join(model.SupportedParameters, ",")
+	for _, want := range []string{"reasoning_effort", "thinking", "output_config", "max_tokens"} {
+		if !strings.Contains(joinedParams, want) {
+			t.Fatalf("SupportedParameters = %v, missing %q", model.SupportedParameters, want)
+		}
+	}
+}
+
+func TestBuildCoreAuthHydratesCapabilitiesFromStoredCatalog(t *testing.T) {
+	storage := []byte(`{"type":"kiro","authMethod":"builder-id","accessToken":"a","refreshToken":"r","region":"us-east-1","expiresAt":"2099-01-01T00:00:00Z","kiro_model_catalog":{"fetched_at":"2026-12-01T00:00:00Z","models":[{"modelId":"claude-opus-4.5","tokenLimits":{"maxInputTokens":1000000,"maxOutputTokens":64000},"additionalModelRequestFieldsSchema":{"properties":{"output_config":{"properties":{"effort":{"enum":["low","medium","high"],"default":"medium"}}}}}}]}}`)
+	const authID = "kiro-hydrate-test.json"
+	if _, err := buildCoreAuth(pluginapi.ExecutorRequest{AuthID: authID, StorageJSON: storage}); err != nil {
+		t.Fatal(err)
+	}
+	cap, ok := modelcapabilities.ForAuth(authID, "claude-opus-4.5")
+	if !ok || cap.InputTokenLimit != 1000000 || cap.EffortPath != modelcapabilities.EffortPathOutputConfig {
+		t.Fatalf("hydrated capability = %+v (ok=%v)", cap, ok)
+	}
+}
+
+func TestListAvailableModelsFallsBackToBearerRPCOn403FeatureNotSupported(t *testing.T) {
+	rpcCalled := false
+	stubCatalog(t, func(request *http.Request) (*http.Response, error) {
+		if request.Method == http.MethodGet && request.URL.Host == "q.us-east-1.amazonaws.com" {
+			return catalogResponse(http.StatusForbidden, `{"message":"This version of Kiro is no longer supported.","reason":"FEATURE_NOT_SUPPORTED"}`), nil
+		}
+		if request.Method == http.MethodPost &&
+			request.URL.Host == "management.us-east-1.kiro.dev" &&
+			request.Header.Get("X-Amz-Target") == "KiroControlPlaneBearerService.ListAvailableModels" &&
+			request.Header.Get("Content-Type") == "application/x-amz-json-1.0" {
+			rpcCalled = true
+			return catalogResponse(http.StatusOK, `{"models":[{"modelId":"claude-sonnet-5.6","tokenLimits":{"maxInputTokens":1000000,"maxOutputTokens":128000}}]}`), nil
+		}
+		return catalogResponse(http.StatusNotFound, `{}`), nil
+	})
+	resp, err := modelsForAuth(t, credential(t, "access", time.Now().Add(30*time.Minute), false))
+	if err != nil {
+		t.Fatalf("expected bearer RPC fallback to succeed, got: %v", err)
+	}
+	if !rpcCalled || modelIDs(resp) != "claude-sonnet-5.6" {
+		t.Fatalf("rpcCalled=%v models=%q", rpcCalled, modelIDs(resp))
+	}
+}
+
+func TestModelsForAuthReusesPeerCatalogOnFeatureNotSupported(t *testing.T) {
+	recordCatalogForAuthMethod("builder-id", []controlPlaneModel{{ModelID: "claude-sonnet-5.6"}})
+	t.Cleanup(func() {
+		lastCatalogByMethod.Lock()
+		delete(lastCatalogByMethod.models, "builder-id")
+		lastCatalogByMethod.Unlock()
+	})
+	stubCatalog(t, func(*http.Request) (*http.Response, error) {
+		return catalogResponse(http.StatusForbidden, `{"reason":"FEATURE_NOT_SUPPORTED"}`), nil
+	})
+	resp, err := modelsForAuth(t, credential(t, "access", time.Now().Add(30*time.Minute), false))
+	if err != nil {
+		t.Fatalf("expected peer catalog fallback on FEATURE_NOT_SUPPORTED, got: %v", err)
+	}
+	if modelIDs(resp) != "claude-sonnet-5.6" {
+		t.Fatalf("models = %q, want claude-sonnet-5.6", modelIDs(resp))
 	}
 }

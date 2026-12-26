@@ -324,10 +324,10 @@ func TestPluginUsesKiroDisplayNameAndStableProviderID(t *testing.T) {
 	if registration.Metadata.Name != "Kiro" {
 		t.Fatalf("plugin display name = %q, want Kiro", registration.Metadata.Name)
 	}
-	if registration.Metadata.GitHubRepository != "https://github.com/nguyenha935/kiro-cpa-plugin" {
+	if registration.Metadata.GitHubRepository != "https://github.com/Cicalaqvq/kiro-cpa-plugin" {
 		t.Fatalf("plugin repository = %q, want standalone repository", registration.Metadata.GitHubRepository)
 	}
-	if registration.Metadata.Author != "nguyenha935" {
+	if registration.Metadata.Author != "Cicalaqvq" {
 		t.Fatalf("plugin author = %q, want standalone project owner", registration.Metadata.Author)
 	}
 	if !registration.Capabilities.AuthProvider {

@@ -38,7 +38,7 @@ func TestLoginStartReturnsTheSignInPage(t *testing.T) {
 	if login.State == "" || !login.ExpiresAt.After(time.Now().UTC()) {
 		t.Fatalf("invalid panel-managed login session: %+v", login)
 	}
-	if login.URL != resourceBasePath+loginResourcePath+"#state="+login.State || strings.Contains(login.URL, "?") {
+	if login.URL != "http://127.0.0.1:8317"+resourceBasePath+loginResourcePath+"#state="+login.State || strings.Contains(login.URL, "?") {
 		t.Fatalf("sign-in URL = %q for state %q", login.URL, login.State)
 	}
 }

@@ -488,7 +488,10 @@ func findKiroConfig(value any) (map[string]any, bool) {
 }
 
 func handleLoginStart(raw []byte) ([]byte, error) {
-	var req pluginapi.AuthLoginStartRequest
+	var req struct {
+		pluginapi.AuthLoginStartRequest
+		BaseURLSnake string `json:"base_url"`
+	}
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, err
 	}
@@ -503,7 +506,8 @@ func handleLoginStart(raw []byte) ([]byte, error) {
 	cleanupLoginFlowsLocked(time.Now().UTC())
 	loginFlows[state] = loginFlow{ExpiresAt: expiresAt}
 	loginFlowsMu.Unlock()
-	return okEnvelope(pluginapi.AuthLoginStartResponse{Provider: providerName, URL: loginURL(currentLoginBaseURL(), state), State: state, ExpiresAt: expiresAt})
+	requestBaseURL := firstNonEmpty(req.BaseURL, req.BaseURLSnake)
+	return okEnvelope(pluginapi.AuthLoginStartResponse{Provider: providerName, URL: loginURL(resolveLoginBaseURL(currentLoginBaseURL(), requestBaseURL), state), State: state, ExpiresAt: expiresAt})
 }
 
 func handleLoginPoll(raw []byte) ([]byte, error) {
@@ -570,8 +574,8 @@ func pluginRegistration() registration {
 		Metadata: pluginapi.Metadata{
 			Name:             pluginDisplayName,
 			Version:          pluginVersion,
-			Author:           "nguyenha935",
-			GitHubRepository: "https://github.com/nguyenha935/kiro-cpa-plugin",
+			Author:           "Cicalaqvq",
+			GitHubRepository: "https://github.com/Cicalaqvq/kiro-cpa-plugin",
 			Logo:             pluginLogoDataURI(),
 			ConfigFields:     pluginConfigFields(),
 		},
@@ -1272,7 +1276,16 @@ func handleModelsForAuth(raw []byte) ([]byte, error) {
 
 	models, err := listAvailableModels(ctx, token)
 	if err != nil {
-		return nil, fmt.Errorf("list Kiro models: %w", err)
+		if isFeatureNotSupportedError(err) {
+			if fallback, ok := fallbackCatalogForAuthMethod(token.AuthMethod); ok {
+				log.Printf("kiro: live model listing returned FEATURE_NOT_SUPPORTED for %s (%s); reusing peer catalogue (%d models)", req.AuthID, token.AuthMethod, len(fallback))
+				models = fallback
+				err = nil
+			}
+		}
+		if err != nil {
+			return nil, fmt.Errorf("list Kiro models: %w", err)
+		}
 	}
 	if storeModelCatalog(token, models, now) {
 		authUpdated = true
@@ -1331,7 +1344,65 @@ func storeModelCatalog(token *kiroauth.KiroTokenData, models []controlPlaneModel
 	return true
 }
 
+var lastCatalogByMethod = struct {
+	sync.RWMutex
+	models map[string][]controlPlaneModel
+}{models: make(map[string][]controlPlaneModel)}
+
+func recordCatalogForAuthMethod(authMethod string, models []controlPlaneModel) {
+	key := strings.ToLower(strings.TrimSpace(authMethod))
+	if key == "" || len(models) == 0 {
+		return
+	}
+	copied := append([]controlPlaneModel(nil), models...)
+	lastCatalogByMethod.Lock()
+	lastCatalogByMethod.models[key] = copied
+	lastCatalogByMethod.Unlock()
+}
+
+func fallbackCatalogForAuthMethod(authMethod string) ([]controlPlaneModel, bool) {
+	key := strings.ToLower(strings.TrimSpace(authMethod))
+	if key == "" {
+		return nil, false
+	}
+	lastCatalogByMethod.RLock()
+	models := lastCatalogByMethod.models[key]
+	lastCatalogByMethod.RUnlock()
+	if len(models) == 0 {
+		return nil, false
+	}
+	return append([]controlPlaneModel(nil), models...), true
+}
+
+func capabilitiesFromCatalog(models []controlPlaneModel) []modelcapabilities.Capability {
+	capabilities := make([]modelcapabilities.Capability, 0, len(models))
+	for _, model := range models {
+		if strings.TrimSpace(model.ModelID) == "" {
+			continue
+		}
+		id := normalizeModelID(model.ModelID)
+		capability := modelcapabilities.Parse(id, model.AdditionalModelRequestFieldsSchema)
+		capability.InputTokenLimit = model.inputTokenLimit()
+		capabilities = append(capabilities, capability)
+	}
+	return capabilities
+}
+
+func supportedParameters(capability modelcapabilities.Capability) []string {
+	params := []string{"tools"}
+	if capability.AcceptsMaxTokens() {
+		params = append(params, "max_tokens", "max_completion_tokens")
+	}
+	if len(capability.EffortLevels) > 0 || capability.CanDisableThinking() {
+		params = append(params, "reasoning_effort", "reasoning", "thinking", "output_config")
+	}
+	return params
+}
+
 func modelsResponse(req pluginapi.AuthModelRequest, token *kiroauth.KiroTokenData, models []controlPlaneModel, authUpdated bool) ([]byte, error) {
+	if token != nil {
+		recordCatalogForAuthMethod(token.AuthMethod, models)
+	}
 	out := make([]pluginapi.ModelInfo, 0, len(models))
 	capabilities := make([]modelcapabilities.Capability, 0, len(models))
 	for _, model := range models {
@@ -1340,12 +1411,16 @@ func modelsResponse(req pluginapi.AuthModelRequest, token *kiroauth.KiroTokenDat
 		}
 		id := normalizeModelID(model.ModelID)
 		capability := modelcapabilities.Parse(id, model.AdditionalModelRequestFieldsSchema)
-		capability.InputTokenLimit = int64(model.TokenLimits.MaxInputTokens)
+		maxInput := model.inputTokenLimit()
+		maxOutput := model.outputTokenLimit(capability)
+		capability.InputTokenLimit = maxInput
 		capabilities = append(capabilities, capability)
 		out = append(out, pluginapi.ModelInfo{
 			ID: id, Object: "model", OwnedBy: providerName, Type: providerName,
 			Name: model.ModelID, DisplayName: defaultString(model.ModelName, id), Description: model.Description,
-			InputTokenLimit: int64(model.TokenLimits.MaxInputTokens), OutputTokenLimit: int64(model.TokenLimits.MaxOutputTokens),
+			InputTokenLimit: maxInput, OutputTokenLimit: maxOutput,
+			ContextLength: maxInput, MaxCompletionTokens: maxOutput,
+			SupportedParameters:        supportedParameters(capability),
 			SupportedGenerationMethods: []string{"chat"}, SupportedInputModalities: model.SupportedInputTypes, SupportedOutputModalities: []string{"text"},
 			Thinking:    thinkingSupport(capability),
 			UserDefined: true,
@@ -1464,11 +1539,40 @@ type controlPlaneModel struct {
 	RateMultiplier      float64  `json:"rateMultiplier"`
 	RateUnit            string   `json:"rateUnit"`
 	SupportedInputTypes []string `json:"supportedInputTypes"`
+	MaxInputTokens      int64    `json:"maxInputTokens,omitempty"`
+	ContextWindow       int64    `json:"contextWindow,omitempty"`
 	TokenLimits         struct {
-		MaxInputTokens  int `json:"maxInputTokens"`
-		MaxOutputTokens int `json:"maxOutputTokens"`
+		MaxInputTokens  int64 `json:"maxInputTokens"`
+		MaxOutputTokens int64 `json:"maxOutputTokens"`
 	} `json:"tokenLimits"`
 	AdditionalModelRequestFieldsSchema json.RawMessage `json:"additionalModelRequestFieldsSchema"`
+}
+
+func (m controlPlaneModel) inputTokenLimit() int64 {
+	if m.TokenLimits.MaxInputTokens > 0 {
+		return m.TokenLimits.MaxInputTokens
+	}
+	if m.MaxInputTokens > 0 {
+		return m.MaxInputTokens
+	}
+	if m.ContextWindow > 0 {
+		return m.ContextWindow
+	}
+	return 0
+}
+
+func (m controlPlaneModel) outputTokenLimit(capability modelcapabilities.Capability) int64 {
+	if m.TokenLimits.MaxOutputTokens > 0 {
+		return m.TokenLimits.MaxOutputTokens
+	}
+	if capability.MaximumOutputTokens > 0 {
+		return capability.MaximumOutputTokens
+	}
+	return 0
+}
+
+func isFeatureNotSupportedError(err error) bool {
+	return err != nil && strings.Contains(strings.ToUpper(err.Error()), "FEATURE_NOT_SUPPORTED")
 }
 
 func listAvailableModels(ctx context.Context, token *kiroauth.KiroTokenData) ([]controlPlaneModel, error) {
@@ -1492,7 +1596,15 @@ func listAvailableModels(ctx context.Context, token *kiroauth.KiroTokenData) ([]
 			return nil, pluginStatusError{status: http.StatusBadGateway, message: "read Kiro models: " + readErr.Error()}
 		}
 		if resp.StatusCode != http.StatusOK {
-			return nil, pluginStatusError{status: resp.StatusCode, message: fmt.Sprintf("list Kiro models returned HTTP %d", resp.StatusCode)}
+			primaryErr := modelCatalogHTTPError(resp.StatusCode, body)
+			account := resolveAccount(token)
+			if page == 0 && account.Provider != kiroroute.ProviderAPIKey &&
+				(resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed) {
+				if rpcModels, rpcErr := listAvailableModelsViaBearerRPC(ctx, token); rpcErr == nil {
+					return rpcModels, nil
+				}
+			}
+			return nil, primaryErr
 		}
 		var result struct {
 			Models    []controlPlaneModel `json:"models"`
@@ -1500,6 +1612,116 @@ func listAvailableModels(ctx context.Context, token *kiroauth.KiroTokenData) ([]
 		}
 		if err := json.Unmarshal(body, &result); err != nil {
 			return nil, pluginStatusError{status: http.StatusBadGateway, message: "decode Kiro models: " + err.Error()}
+		}
+		models = append(models, result.Models...)
+		nextToken = result.NextToken
+		if nextToken == "" {
+			return models, nil
+		}
+	}
+	return models, pluginStatusError{status: http.StatusServiceUnavailable, message: "Kiro model pagination exceeded 10 pages"}
+}
+
+func modelCatalogHTTPError(status int, body []byte) error {
+	message := fmt.Sprintf("list Kiro models returned HTTP %d", status)
+	if status == http.StatusForbidden && strings.Contains(strings.ToUpper(string(body)), "FEATURE_NOT_SUPPORTED") {
+		message += ": FEATURE_NOT_SUPPORTED"
+	}
+	return pluginStatusError{status: status, message: message}
+}
+
+func catalogBearerProfileARN(token *kiroauth.KiroTokenData) string {
+	if token == nil {
+		return ""
+	}
+	if arn := strings.TrimSpace(token.ProfileArn); arn != "" {
+		return arn
+	}
+	switch strings.ToLower(strings.TrimSpace(token.AuthMethod)) {
+	case "builder-id":
+		return kiroroute.PublicBuilderIDProfileARN
+	case "social":
+		return kiroroute.PublicSocialProfileARN
+	default:
+		return ""
+	}
+}
+
+func newControlPlaneBearerModelsRequest(ctx context.Context, token *kiroauth.KiroTokenData, nextToken, profileARN string) (*http.Request, error) {
+	if token == nil {
+		return nil, pluginStatusError{status: http.StatusUnauthorized, message: "Kiro credential is missing"}
+	}
+	account := resolveAccount(token)
+	baseURL, err := account.ControlPlaneBaseURL()
+	if err != nil {
+		return nil, pluginStatusError{status: http.StatusBadRequest, message: err.Error()}
+	}
+	payload := map[string]any{"origin": kiroroute.OriginKiroCLI}
+	if profileARN = strings.TrimSpace(profileARN); profileARN != "" {
+		payload["profileArn"] = profileARN
+	}
+	if nextToken != "" {
+		payload["nextToken"] = nextToken
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token.AccessToken)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", "application/x-amz-json-1.0")
+	req.Header.Set("X-Amz-Target", "KiroControlPlaneBearerService.ListAvailableModels")
+	req.Header.Set("User-Agent", kiroauth.ClientUserAgent())
+	req.Header.Set("X-Amz-User-Agent", kiroauth.ClientAWSUserAgent("kirocontrolplanebearer"))
+	if account.TokenType != "" {
+		req.Header.Set("TokenType", account.TokenType)
+	}
+	return req, nil
+}
+
+func listAvailableModelsViaBearerRPC(ctx context.Context, token *kiroauth.KiroTokenData) ([]controlPlaneModel, error) {
+	profileARN := catalogBearerProfileARN(token)
+	models, err := fetchBearerRPCModels(ctx, token, profileARN)
+	if err == nil {
+		return models, nil
+	}
+	var statusErr pluginStatusError
+	if profileARN != "" && strings.TrimSpace(token.ProfileArn) == "" && errors.As(err, &statusErr) && statusErr.status == http.StatusBadRequest {
+		return fetchBearerRPCModels(ctx, token, "")
+	}
+	return nil, err
+}
+
+func fetchBearerRPCModels(ctx context.Context, token *kiroauth.KiroTokenData, profileARN string) ([]controlPlaneModel, error) {
+	models := make([]controlPlaneModel, 0, 24)
+	nextToken := ""
+	for page := 0; page < maxPages; page++ {
+		req, err := newControlPlaneBearerModelsRequest(ctx, token, nextToken, profileARN)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := credentialHTTPClient(token.ProxyURL, credentialRequestTimeout).Do(req)
+		if err != nil {
+			return nil, pluginStatusError{status: http.StatusBadGateway, message: "list Kiro models (controlplane): " + err.Error()}
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		if readErr != nil {
+			return nil, pluginStatusError{status: http.StatusBadGateway, message: "read Kiro models (controlplane): " + readErr.Error()}
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, modelCatalogHTTPError(resp.StatusCode, body)
+		}
+		var result struct {
+			Models    []controlPlaneModel `json:"models"`
+			NextToken string              `json:"nextToken"`
+		}
+		if err := json.Unmarshal(body, &result); err != nil {
+			return nil, pluginStatusError{status: http.StatusBadGateway, message: "decode Kiro models (controlplane): " + err.Error()}
 		}
 		models = append(models, result.Models...)
 		nextToken = result.NextToken
@@ -1596,13 +1818,13 @@ func apiRegionOverride(token *kiroauth.KiroTokenData) string {
 }
 
 func thinkingSupport(capability modelcapabilities.Capability) *pluginapi.ThinkingSupport {
-	if len(capability.EffortLevels) == 0 {
+	if len(capability.EffortLevels) == 0 && !capability.CanDisableThinking() {
 		return nil
 	}
 	levels := append([]string(nil), capability.EffortLevels...)
 	return &pluginapi.ThinkingSupport{
-		ZeroAllowed:    capability.SupportsEffort("none"),
-		DynamicAllowed: false,
+		ZeroAllowed:    capability.CanDisableThinking(),
+		DynamicAllowed: len(levels) > 0,
 		Levels:         levels,
 	}
 }
@@ -1830,6 +2052,11 @@ func buildCoreAuth(req pluginapi.ExecutorRequest) (*coreauth.Auth, error) {
 	token, err := decodeToken(req.StorageJSON)
 	if err != nil {
 		return nil, err
+	}
+	if req.AuthID != "" && !modelcapabilities.HasAuth(req.AuthID) {
+		if stored, ok := storedModelCatalog(token); ok {
+			modelcapabilities.ReplaceForAuth(req.AuthID, capabilitiesFromCatalog(stored.Models))
+		}
 	}
 	// CPA sends mutable management settings separately from the provider-owned
 	// credential JSON on every executor call. Merge them before constructing the

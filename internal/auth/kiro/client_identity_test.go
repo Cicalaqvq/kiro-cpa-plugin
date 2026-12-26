@@ -8,7 +8,7 @@ import (
 
 func TestClientIdentityUsesBuildPlatformWithoutMachineIdentifier(t *testing.T) {
 	userAgent := ClientUserAgent()
-	for _, expected := range []string{"KiroCLI/", "os/" + runtime.GOOS, "arch/" + runtime.GOARCH, "app/AmazonQ-For-CLI"} {
+	for _, expected := range []string{"KiroCLI/", "os/" + runtime.GOOS, "arch/" + runtime.GOARCH, "md/appVersion-" + ClientVersion(), "app/AmazonQ-For-CLI"} {
 		if !strings.Contains(userAgent, expected) {
 			t.Fatalf("user agent %q does not contain %q", userAgent, expected)
 		}
@@ -19,7 +19,7 @@ func TestClientIdentityUsesBuildPlatformWithoutMachineIdentifier(t *testing.T) {
 		}
 	}
 	awsUserAgent := ClientAWSUserAgent("ssooidc")
-	for _, expected := range []string{"api/ssooidc/", "os/" + runtime.GOOS, "arch/" + runtime.GOARCH, "md/appVersion#" + ClientVersion()} {
+	for _, expected := range []string{"api/ssooidc/", "os/" + runtime.GOOS, "arch/" + runtime.GOARCH, "md/appVersion-" + ClientVersion()} {
 		if !strings.Contains(awsUserAgent, expected) {
 			t.Fatalf("AWS user agent %q does not contain %q", awsUserAgent, expected)
 		}

@@ -44,6 +44,8 @@ func keepLoginSettings(t *testing.T) {
 func TestNormalizeLoginBaseURL(t *testing.T) {
 	valid := map[string]string{
 		"":                           "",
+		"relative":                   "relative",
+		"  RELATIVE  ":               "relative",
 		"http://127.0.0.1:8317":      "http://127.0.0.1:8317",
 		"  http://127.0.0.1:8317/  ": "http://127.0.0.1:8317",
 		"https://cpa.example.com":    "https://cpa.example.com",
@@ -81,51 +83,79 @@ func TestNormalizeLoginBaseURL(t *testing.T) {
 	}
 }
 
-func TestLoginLinkStaysRelativeWithoutLoginBaseURL(t *testing.T) {
-	// The Management Center resolves the link against its own origin; the
-	// default must remain exactly the relative link it has always received.
+func TestLoginLinkUsesRequestBaseURLOriginByDefault(t *testing.T) {
+	// Without login_base_url, StartLogin derives scheme://host from CPA's
+	// base_url so desktop clients like EasyCLIProxyAPI get a valid absolute link.
 	keepLoginSettings(t)
 	configurePlugin(configureRequest("plugins:\n  configs:\n    kiro-ha:\n      min_token_interval: 4s\n"))
 	login := startTestLogin(t)
-	if want := resourceBasePath + loginResourcePath + "#state=" + login.State; login.URL != want {
+	want := "http://127.0.0.1:8317" + resourceBasePath + loginResourcePath + "#state=" + login.State
+	if login.URL != want {
 		t.Fatalf("sign-in URL = %q, want %q", login.URL, want)
+	}
+	parsed, err := url.Parse(login.URL)
+	if err != nil || !parsed.IsAbs() || parsed.Host != "127.0.0.1:8317" {
+		t.Fatalf("sign-in URL %q does not parse as an absolute link: %v", login.URL, err)
+	}
+}
+
+func TestLoginLinkStaysRelativeWhenRequestBaseURLEmptyOrOptedIn(t *testing.T) {
+	keepLoginSettings(t)
+	raw, err := handleLoginStart([]byte(`{"provider":"kiro"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var envelope struct {
+		Result pluginapi.AuthLoginStartResponse `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	if want := resourceBasePath + loginResourcePath + "#state=" + envelope.Result.State; envelope.Result.URL != want {
+		t.Fatalf("sign-in URL without base_url = %q, want %q", envelope.Result.URL, want)
+	}
+
+	configurePlugin(configureRequest("plugins:\n  configs:\n    kiro-ha:\n      login_base_url: relative\n"))
+	login := startTestLogin(t)
+	if want := resourceBasePath + loginResourcePath + "#state=" + login.State; login.URL != want {
+		t.Fatalf("sign-in URL with relative opt-in = %q, want %q", login.URL, want)
 	}
 }
 
 func TestLoginBaseURLMakesTheLinkAbsolute(t *testing.T) {
 	for name, doc := range map[string]string{
-		"plugin section": "login_base_url: http://127.0.0.1:8317/\n",
-		"plugin id":      "plugins:\n  configs:\n    kiro-ha:\n      login_base_url: http://127.0.0.1:8317/\n",
-		"provider name":  "plugins:\n  configs:\n    kiro:\n      login_base_url: http://127.0.0.1:8317\n",
+		"plugin section": "login_base_url: https://cpa.example.com/\n",
+		"plugin id":      "plugins:\n  configs:\n    kiro-ha:\n      login_base_url: https://cpa.example.com/\n",
+		"provider name":  "plugins:\n  configs:\n    kiro:\n      login_base_url: https://cpa.example.com\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			keepLoginSettings(t)
 			configurePlugin(configureRequest(doc))
-			if pluginSettings.LoginBaseURL != "http://127.0.0.1:8317" || pluginSettings.MinTokenInterval != "3s" || pluginSettings.SuspendCooldown != "2h" {
+			if pluginSettings.LoginBaseURL != "https://cpa.example.com" || pluginSettings.MinTokenInterval != "3s" || pluginSettings.SuspendCooldown != "2h" {
 				t.Fatalf("settings after configure: %#v", pluginSettings)
 			}
 			login := startTestLogin(t)
-			want := "http://127.0.0.1:8317" + resourceBasePath + loginResourcePath + "#state=" + login.State
+			want := "https://cpa.example.com" + resourceBasePath + loginResourcePath + "#state=" + login.State
 			if login.URL != want {
 				t.Fatalf("sign-in URL = %q, want %q", login.URL, want)
 			}
 			// EasyCLIProxyAPI accepts the link only if it parses on its own.
 			parsed, err := url.Parse(login.URL)
-			if err != nil || !parsed.IsAbs() || parsed.Host != "127.0.0.1:8317" || parsed.Fragment != "state="+login.State {
+			if err != nil || !parsed.IsAbs() || parsed.Host != "cpa.example.com" || parsed.Fragment != "state="+login.State {
 				t.Fatalf("sign-in URL %q does not parse as an absolute link: %v", login.URL, err)
 			}
 		})
 	}
 }
 
-func TestInvalidLoginBaseURLFallsBackToTheRelativeLink(t *testing.T) {
+func TestInvalidLoginBaseURLFallsBackToRequestBaseURLOrigin(t *testing.T) {
 	keepLoginSettings(t)
 	configurePlugin(configureRequest("plugins:\n  configs:\n    kiro-ha:\n      login_base_url: http://127.0.0.1:8317/v8/management\n      suspend_cooldown: 3h\n"))
 	if pluginSettings.LoginBaseURL != "" || pluginSettings.SuspendCooldown != "3h" {
 		t.Fatalf("settings after an invalid base: %#v", pluginSettings)
 	}
 	login := startTestLogin(t)
-	if want := resourceBasePath + loginResourcePath + "#state=" + login.State; login.URL != want {
+	if want := "http://127.0.0.1:8317" + resourceBasePath + loginResourcePath + "#state=" + login.State; login.URL != want {
 		t.Fatalf("sign-in URL = %q, want %q", login.URL, want)
 	}
 }

@@ -32,7 +32,7 @@ The plugin:
 go test ./...
 go vet ./...
 CGO_ENABLED=1 go build -trimpath -buildmode=c-shared \
-  -ldflags "-X github.com/nguyenha935/kiro-cpa-plugin/internal/auth/kiro.clientVersion=3.1.0 -X main.pluginVersion=<version>" \
+  -ldflags "-X github.com/nguyenha935/kiro-cpa-plugin/internal/auth/kiro.clientVersion=3.14.0 -X main.pluginVersion=<version>" \
   -o package/kiro-ha.so ./cmd/kiro-plugin
 sha256sum package/kiro-ha.so > package/kiro-ha.so.sha256
 ```
@@ -78,23 +78,22 @@ Builder ID and IAM Identity Center use Kiro CLI's remote device flow, so they al
 
 ### Clients
 
-The sign-in link is relative by default. CPA gives the plugin only its own loopback callback address, so the plugin cannot know the address a browser uses to reach CPA; the Management Center resolves the relative link against its own origin, which is the CPA that serves the page.
+By default, the sign-in link uses the scheme and host from CPA's callback URL, such as `http://127.0.0.1:8317`, so both the local Management Center and EasyCLIProxyAPI receive a valid absolute URL without extra configuration.
 
 | Client | Setup |
 | --- | --- |
-| Official Management Center, served by CPA | None. |
-| EasyCLIProxyAPI | Set `login_base_url`, then enter the management key on the sign-in page. |
-
-EasyCLIProxyAPI accepts only an absolute sign-in link and rejects the relative one as invalid (登录链接无效). It opens the link in the system browser, so set `login_base_url` to the address at which that browser reaches CPA. For the CPA EasyCLIProxyAPI runs on the same machine, that is `http://127.0.0.1:<port>`:
+| Local Management Center | None. |
+| EasyCLIProxyAPI on the same host | None; enter the management key on the sign-in page if prompted. |
+| Remote CPA | Set `login_base_url` to the external origin such as `https://cpa.example.com`, or set `login_base_url: relative` to keep links relative to the Management Center. |
 
 ```yaml
 plugins:
   configs:
     kiro-ha:
-      login_base_url: http://127.0.0.1:8317
+      login_base_url: https://cpa.example.com
 ```
 
-Give the scheme and host only. A value with a path, query, fragment or user name is ignored with a warning in the CPA log, and the link stays relative. A CPA on another host needs the address the browser opens it at, for example `https://cpa.example.com`; `127.0.0.1` reaches only the machine the browser runs on. CPA applies the setting when it reloads its configuration, without a restart. To make the link relative again, remove the key and restart CPA.
+Give the scheme and host only, or `relative`. A value with a path, query, fragment or user name is ignored with a warning in the CPA log, and the link falls back to the callback URL origin. CPA applies the setting when it reloads its configuration, without a restart. To clear an explicit override, remove the key and restart CPA.
 
 The page opens outside EasyCLIProxyAPI, so it asks for the management key; EasyCLIProxyAPI shows the key in its settings under 管理密钥. EasyCLIProxyAPI's quota view covers only its built-in providers and shows no Kiro usage; open the [Kiro Usage](#kiro-usage) page for that.
 
@@ -116,7 +115,7 @@ A history whose oldest turn is the assistant's, as clients that trim a long conv
 
 Image content is validated in every OpenAI Chat message. An unsupported remote image URL or malformed image data URL in a later turn now returns HTTP 400. Previously, validation stopped at the first user message and the translator could silently drop a later image.
 
-Reasoning controls are advertised only when the authenticated account's Kiro model schema declares an `effort` enum. Claude models currently use `additionalModelRequestFields.output_config.effort`; GPT models use `additionalModelRequestFields.reasoning.effort`. The plugin forwards the selected level through that declared path for OpenAI Responses, Chat Completions, and Anthropic Messages.
+Reasoning controls are advertised when the authenticated account's Kiro model schema declares an `effort` enum or `thinking.type` toggle. Claude models use `additionalModelRequestFields.output_config.effort` and `thinking.type: "disabled"` when disabling thinking; GPT models use `additionalModelRequestFields.reasoning.effort`. The plugin forwards the selected level for OpenAI Responses, Chat Completions, and Anthropic Messages, including mid-conversation effort directives, numeric thinking budgets, and model suffixes. Model context limits are published through both `InputTokenLimit`/`OutputTokenLimit` and `ContextLength`/`MaxCompletionTokens` so clients observe full 1M context windows, and trailing `[1m]` suffixes are stripped before calling Kiro.
 
 The Management API route `GET /v0/management/plugins/kiro/capabilities` (management key required) exposes only the intersection of non-secret model capability metadata discovered for the connected accounts. Local catalog synchronizers can use it instead of maintaining guessed model lists. It contains no account identifiers, profile ARNs, tokens, or quota data.
 

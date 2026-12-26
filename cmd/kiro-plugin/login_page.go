@@ -1,5 +1,10 @@
 package main
 
+import (
+	"net/url"
+	"strings"
+)
+
 // The sign-in page lets the stock Management Center add a Kiro account. Its
 // OAuth page shows a plugin card that calls StartLogin and polls the returned
 // state, but it has no Kiro form: the method and its fields go to the
@@ -18,14 +23,37 @@ const loginResourcePath = "/login"
 
 var loginShell = newShellPage("Kiro sign-in", panelBaseCSS+signInCSS+loginShellCSS, shellScript(loginShellText, loginShellLogic), fillShellSlots(loginShellBody))
 
-// loginURL is relative unless login_base_url is set. CPA hands StartLogin only
-// its loopback callback base, and the Management Center resolves the link
-// against its own origin, which is the CPA that serves this page. A client
-// that opens the link elsewhere (EasyCLIProxyAPI parses it with new URL() and
-// hands it to the system browser) needs an absolute link, and only the
-// operator knows which address reaches this CPA from there.
+// loginURL builds the sign-in page URL for StartLogin.
 func loginURL(base, state string) string {
 	return base + resourceBasePath + loginResourcePath + "#state=" + state
+}
+
+// originFromURL extracts scheme://host from an http(s) URL, rejecting userinfo
+// or unsupported schemes.
+func originFromURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+// resolveLoginBaseURL chooses the sign-in link origin: an explicit
+// login_base_url wins ("relative" forces a relative link), otherwise the origin
+// of CPA's callback base_url is used so desktop clients such as EasyCLIProxyAPI
+// receive an absolute URL out of the box.
+func resolveLoginBaseURL(configured, requestBaseURL string) string {
+	if strings.EqualFold(strings.TrimSpace(configured), "relative") {
+		return ""
+	}
+	if configured = strings.TrimSpace(configured); configured != "" {
+		return configured
+	}
+	return originFromURL(requestBaseURL)
 }
 
 func handleLoginShell() ([]byte, error) {
