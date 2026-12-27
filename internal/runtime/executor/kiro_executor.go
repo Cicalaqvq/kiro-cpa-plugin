@@ -2366,13 +2366,28 @@ func (e *KiroExecutor) streamToChannelWithAliases(ctx context.Context, body io.R
 		if eventErr != nil {
 			if errors.Is(eventErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 				progress.logSummary("canceled", "", totalUsage, ctx.Err())
-			} else {
-				log.Errorf("kiro: streamToChannel error: %v", eventErr)
-				progress.logSummary("error", "", totalUsage, eventErr)
+				out <- cliproxyexecutor.StreamChunk{Err: normalizeTransportError(eventErr)}
+				return false
+			}
+			log.Errorf("kiro: streamToChannel error: %v", eventErr)
+			progress.logSummary("error", "", totalUsage, eventErr)
+
+			var chunkErr error
+			if currentToolUse != nil {
+				if idle := progress.idleDuration(); idle >= toolSilenceResetHintThreshold {
+					chunkErr = statusErr{
+						code: http.StatusBadGateway,
+						msg: fmt.Sprintf("kiro upstream reset the stream during tool call %q after %s of silence (Kiro buffers large tool parameters server-side and drops streams idle ~4m; split large file writes into smaller incremental chunks): %v",
+							aliases.original(currentToolUse.Name), idle.Round(time.Second), eventErr),
+					}
+				}
+			}
+			if chunkErr == nil {
+				chunkErr = normalizeTransportError(eventErr)
 			}
 
 			// Send error to channel for client notification
-			out <- cliproxyexecutor.StreamChunk{Err: normalizeTransportError(eventErr)}
+			out <- cliproxyexecutor.StreamChunk{Err: chunkErr}
 			return false
 		}
 		if msg == nil {

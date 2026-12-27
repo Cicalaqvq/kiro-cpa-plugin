@@ -3,6 +3,7 @@ package executor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -165,5 +166,56 @@ func TestStreamUnknownEventLoggedOnceWithKeysOnly(t *testing.T) {
 	}
 	if strings.Contains(output, "DO_NOT_LOG") {
 		t.Fatalf("log leaked unknown event payload value:\n%s", output)
+	}
+}
+
+func TestStreamToolCallSilenceResetProducesActionableError(t *testing.T) {
+	originalThreshold := toolSilenceResetHintThreshold
+	toolSilenceResetHintThreshold = 30 * time.Millisecond
+	t.Cleanup(func() { toolSilenceResetHintThreshold = originalThreshold })
+
+	originalInterval := streamProgressLogInterval
+	streamProgressLogInterval = 10 * time.Second
+	t.Cleanup(func() { streamProgressLogInterval = originalInterval })
+
+	upstream, writer := io.Pipe()
+	out := make(chan cliproxyexecutor.StreamChunk, 64)
+	done := make(chan bool, 1)
+	go func() {
+		defer close(out)
+		done <- (&KiroExecutor{}).streamToChannel(
+			withStreamTraceLabel(context.Background(), "cred-tool-reset.json"),
+			upstream, out, sdktranslator.FormatClaude, "claude-opus-5.5", nil, nil, 0,
+		)
+	}()
+
+	go func() {
+		_, _ = writer.Write(kiroEvent("toolUseEvent", `{"toolUseEvent":{"toolUseId":"call_write_1","name":"write","input":"{\"filePath\":\"pelican.html\""}}`))
+		time.Sleep(50 * time.Millisecond)
+		_ = writer.CloseWithError(errors.New("stream error: stream ID 9; INTERNAL_ERROR; received from peer"))
+	}()
+
+	var gotErr error
+	for chunk := range out {
+		if chunk.Err != nil {
+			gotErr = chunk.Err
+		}
+	}
+	if ok := <-done; ok {
+		t.Fatal("streamToChannel returned true after mid-tool stream reset")
+	}
+	if gotErr == nil {
+		t.Fatal("expected stream error, got nil")
+	}
+	msg := gotErr.Error()
+	for _, want := range []string{
+		`during tool call "write"`,
+		"Kiro buffers large tool parameters server-side",
+		"split large file writes into smaller incremental chunks",
+		"INTERNAL_ERROR",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("error %q missing %q", msg, want)
+		}
 	}
 }

@@ -15,6 +15,11 @@ import (
 // without enabling debug mode. Tests shorten this value.
 var streamProgressLogInterval = 15 * time.Second
 
+// toolSilenceResetHintThreshold is the minimum idle silence during an open tool
+// call before a mid-stream transport reset is annotated with Kiro's server-side
+// tool-argument buffering explanation. Tests shorten this value.
+var toolSilenceResetHintThreshold = 2 * time.Minute
+
 type streamProgressTracker struct {
 	mu             sync.Mutex
 	startedAt      time.Time
@@ -156,6 +161,13 @@ func (p *streamProgressTracker) recordUnknownEvent(eventType string, event map[s
 	sort.Strings(keys)
 	log.Infof("kiro: stream received unrecognized event (credential=%s model=%s event_type=%s keys=%v)",
 		credential, model, eventType, keys)
+}
+
+func (p *streamProgressTracker) idleDuration() time.Duration {
+	p.mu.Lock()
+	idle := time.Since(p.lastFrameAt)
+	p.mu.Unlock()
+	return idle
 }
 
 func (p *streamProgressTracker) logProgress() {

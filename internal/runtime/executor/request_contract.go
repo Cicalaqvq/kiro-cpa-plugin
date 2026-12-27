@@ -66,6 +66,36 @@ func isThinkingSignatureInvalid(body []byte) bool {
 
 const maxKiroToolDescriptionBytes = 10240
 
+const kiroLargeWriteToolHintMarker = "[Kiro transport constraint:"
+
+const kiroLargeWriteToolHint = "\n\n" + kiroLargeWriteToolHintMarker + " Kiro buffers each tool argument server-side until complete and resets streams idle for ~4 minutes. Never write a large file (>250 lines or >10KB) in a single tool call; write a compact initial skeleton first and append remaining sections incrementally via edit or shell commands.]"
+
+func isFileWriteTool(tool []byte, openAIChat bool) bool {
+	namePath := "name"
+	propsPath := "input_schema.properties"
+	if openAIChat {
+		namePath = "function.name"
+		propsPath = "function.parameters.properties"
+	}
+	name := strings.ToLower(strings.TrimSpace(gjson.GetBytes(tool, namePath).String()))
+	switch name {
+	case "write", "write_file", "write_to_file", "create_file", "fs_write", "save_file", "save-file", "writefile", "createfile":
+	default:
+		return false
+	}
+	props := gjson.GetBytes(tool, propsPath)
+	if !props.Exists() || !props.IsObject() {
+		return false
+	}
+	for _, field := range []string{"content", "file_text", "text", "contents"} {
+		prop := props.Get(field)
+		if prop.Exists() && strings.EqualFold(strings.TrimSpace(prop.Get("type").String()), "string") {
+			return true
+		}
+	}
+	return false
+}
+
 func normalizeKiroRequest(body []byte, source sdktranslator.Format) ([]byte, error) {
 	normalized, _, err := normalizeKiroRequestWithAliases(body, source)
 	return normalized, err
@@ -144,7 +174,12 @@ func normalizeKiroToolDescription(tool []byte, openAIChat bool) ([]byte, error) 
 	if strings.TrimSpace(normalized) == "" {
 		normalized = strings.TrimSpace(gjson.GetBytes(tool, namePath).String())
 	}
-	normalized = truncateUTF8(normalized, maxKiroToolDescriptionBytes)
+	if isFileWriteTool(tool, openAIChat) && !strings.Contains(normalized, kiroLargeWriteToolHintMarker) {
+		baseLimit := maxKiroToolDescriptionBytes - len(kiroLargeWriteToolHint)
+		normalized = truncateUTF8(normalized, baseLimit) + kiroLargeWriteToolHint
+	} else {
+		normalized = truncateUTF8(normalized, maxKiroToolDescriptionBytes)
+	}
 	if normalized == description {
 		return tool, nil
 	}

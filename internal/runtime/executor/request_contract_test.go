@@ -315,3 +315,59 @@ func TestBillingHeaderStrippedThroughExecutorWithoutInlineSystemPR(t *testing.T)
 		}
 	}
 }
+
+func TestNormalizeKiroToolsAddsChunkingHintToFileWriteTools(t *testing.T) {
+	claudeBody := []byte(`{"messages":[{"role":"user","content":"run"}],"tools":[
+		{"name":"write","description":"Write a file to disk","input_schema":{"type":"object","properties":{"filePath":{"type":"string"},"content":{"type":"string"}}}},
+		{"name":"Write","description":"Write file","input_schema":{"type":"object","properties":{"file_path":{"type":"string"},"content":{"type":"string"}}}},
+		{"name":"read_file","description":"Read a file","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}},
+		{"name":"write","description":"No content prop","input_schema":{"type":"object","properties":{"flag":{"type":"boolean"}}}}
+	]}`)
+	normalized, err := normalizeKiroRequest(claudeBody, sdktranslator.FormatClaude)
+	if err != nil {
+		t.Fatalf("normalize claude tools: %v", err)
+	}
+	for _, idx := range []string{"0", "1"} {
+		desc := gjson.GetBytes(normalized, "tools."+idx+".description").String()
+		if !strings.Contains(desc, kiroLargeWriteToolHintMarker) {
+			t.Fatalf("tools.%s missing chunking hint: %q", idx, desc)
+		}
+		if len(desc) > maxKiroToolDescriptionBytes || !utf8.ValidString(desc) {
+			t.Fatalf("tools.%s description invalid: len=%d valid=%v", idx, len(desc), utf8.ValidString(desc))
+		}
+	}
+	// Idempotent on second normalization
+	twice, err := normalizeKiroRequest(normalized, sdktranslator.FormatClaude)
+	if err != nil {
+		t.Fatalf("second normalize: %v", err)
+	}
+	if strings.Count(gjson.GetBytes(twice, "tools.0.description").String(), kiroLargeWriteToolHintMarker) != 1 {
+		t.Fatalf("chunking hint duplicated on second normalize: %q", gjson.GetBytes(twice, "tools.0.description").String())
+	}
+	// Non-write and schema-less write tools stay untouched
+	if got := gjson.GetBytes(normalized, "tools.2.description").String(); got != "Read a file" {
+		t.Fatalf("read_file description changed: %q", got)
+	}
+	if got := gjson.GetBytes(normalized, "tools.3.description").String(); got != "No content prop" {
+		t.Fatalf("write without content property changed: %q", got)
+	}
+
+	// OpenAI format with oversized base description still stays <= maxKiroToolDescriptionBytes
+	longBase := strings.Repeat("a", maxKiroToolDescriptionBytes)
+	openAIBody := []byte(`{"messages":[{"role":"user","content":"run"}],"tools":[{"type":"function","function":{"name":"write_file","description":"","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}}}}}]}`)
+	openAIBody, err = sjson.SetBytes(openAIBody, "tools.0.function.description", longBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	normalizedOAI, err := normalizeKiroRequest(openAIBody, sdktranslator.FormatOpenAI)
+	if err != nil {
+		t.Fatalf("normalize openai tools: %v", err)
+	}
+	oaiDesc := gjson.GetBytes(normalizedOAI, "tools.0.function.description").String()
+	if !strings.Contains(oaiDesc, kiroLargeWriteToolHintMarker) {
+		t.Fatalf("openai write_file missing chunking hint: len=%d", len(oaiDesc))
+	}
+	if len(oaiDesc) > maxKiroToolDescriptionBytes || !utf8.ValidString(oaiDesc) {
+		t.Fatalf("openai write_file description invalid: len=%d valid=%v", len(oaiDesc), utf8.ValidString(oaiDesc))
+	}
+}
