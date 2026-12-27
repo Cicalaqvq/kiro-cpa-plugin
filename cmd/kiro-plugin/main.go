@@ -1405,6 +1405,13 @@ func modelsResponse(req pluginapi.AuthModelRequest, token *kiroauth.KiroTokenDat
 	}
 	out := make([]pluginapi.ModelInfo, 0, len(models))
 	capabilities := make([]modelcapabilities.Capability, 0, len(models))
+	seenIDs := make(map[string]bool, len(models)*2)
+	for _, model := range models {
+		if strings.TrimSpace(model.ModelID) == "" {
+			continue
+		}
+		seenIDs[normalizeModelID(model.ModelID)] = true
+	}
 	for _, model := range models {
 		if strings.TrimSpace(model.ModelID) == "" {
 			continue
@@ -1415,7 +1422,7 @@ func modelsResponse(req pluginapi.AuthModelRequest, token *kiroauth.KiroTokenDat
 		maxOutput := model.outputTokenLimit(capability)
 		capability.InputTokenLimit = maxInput
 		capabilities = append(capabilities, capability)
-		out = append(out, pluginapi.ModelInfo{
+		info := pluginapi.ModelInfo{
 			ID: id, Object: "model", OwnedBy: providerName, Type: providerName,
 			Name: model.ModelID, DisplayName: defaultString(model.ModelName, id), Description: model.Description,
 			InputTokenLimit: maxInput, OutputTokenLimit: maxOutput,
@@ -1424,7 +1431,14 @@ func modelsResponse(req pluginapi.AuthModelRequest, token *kiroauth.KiroTokenDat
 			SupportedGenerationMethods: []string{"chat"}, SupportedInputModalities: model.SupportedInputTypes, SupportedOutputModalities: []string{"text"},
 			Thinking:    thinkingSupport(capability),
 			UserDefined: true,
-		})
+		}
+		out = append(out, info)
+		if alias, ok := modelcapabilities.HyphenatedClaudeAlias(id); ok && !seenIDs[alias] {
+			seenIDs[alias] = true
+			aliasInfo := info
+			aliasInfo.ID = alias
+			out = append(out, aliasInfo)
+		}
 	}
 	modelcapabilities.ReplaceForAuth(req.AuthID, capabilities)
 	response := pluginapi.ModelResponse{Provider: providerName, Models: out}

@@ -471,3 +471,59 @@ func TestClaudeThinkingDisabledAndModelSuffixReachKiro(t *testing.T) {
 		t.Fatalf("output_config.effort = %q, want max; payload=%s", got, sent)
 	}
 }
+
+func TestMapModelToKiroCanonicalizesHyphenatedClaudeAliases(t *testing.T) {
+	executor := NewKiroExecutor(nil)
+	tests := map[string]string{
+		"claude-sonnet-5-6":             "claude-sonnet-5.6",
+		"claude-sonnet-5-6[1m]":         "claude-sonnet-5.6",
+		"claude-opus-5-5(high)":         "claude-opus-5.5",
+		"kiro/claude-opus-4-6[1m](max)": "claude-opus-4.6",
+		"claude-sonnet-4-20250514":      "claude-sonnet-4-20250514",
+		"claude-opus-5":                 "claude-opus-5",
+		"gpt-5.6-sol":                   "gpt-5.6-sol",
+	}
+	for input, want := range tests {
+		if got := executor.mapModelToKiro(input); got != want {
+			t.Errorf("mapModelToKiro(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
+func TestMapModelToKiroForAuthPreservesExactCatalogMatchAndResolvesEffort(t *testing.T) {
+	executor := NewKiroExecutor(nil)
+	auth := builderIDAuth("auth-hyphen-alias-test")
+	modelcapabilities.ReplaceForAuth(auth.ID, []modelcapabilities.Capability{
+		{
+			ModelID:         "claude-opus-5.5",
+			EffortPath:      modelcapabilities.EffortPathOutputConfig,
+			EffortLevels:    []string{"low", "medium", "high", "xhigh", "max"},
+			InputTokenLimit: 1000000,
+			SchemaObserved:  true,
+		},
+		{
+			ModelID: "claude-opus-6-0",
+		},
+	})
+
+	if got := executor.mapModelToKiroForAuth(auth, "claude-opus-6-0"); got != "claude-opus-6-0" {
+		t.Fatalf("exact catalog match = %q, want claude-opus-6-0", got)
+	}
+	kiroModel := executor.mapModelToKiroForAuth(auth, "claude-opus-5-5[1m]")
+	if kiroModel != "claude-opus-5.5" {
+		t.Fatalf("canonicalized model = %q, want claude-opus-5.5", kiroModel)
+	}
+
+	payload := []byte(`{"model":"claude-opus-5-5","output_config":{"effort":"xhigh"},"messages":[{"role":"user","content":"hi"}]}`)
+	opts := cliproxyexecutor.Options{
+		SourceFormat:    sdktranslator.FromString("claude"),
+		OriginalRequest: payload,
+		Metadata:        map[string]any{},
+	}
+	if err := prepareModelCapability(auth, kiroModel, payload, &opts); err != nil {
+		t.Fatalf("prepareModelCapability: %v", err)
+	}
+	if got := opts.Metadata[cliproxyexecutor.ReasoningEffortMetadataKey]; got != "xhigh" {
+		t.Fatalf("effort = %#v, want xhigh", got)
+	}
+}

@@ -126,7 +126,7 @@ func TestModelsForAuthAnswersFromStoredCatalogWithoutNetwork(t *testing.T) {
 	})
 	for name, expiresAt := range map[string]time.Time{"valid token": time.Now().Add(30 * time.Minute), "expired token": time.Now().Add(-time.Minute)} {
 		response, err := modelsForAuth(t, credential(t, "access", expiresAt, true))
-		if err != nil || modelIDs(response) != "claude-haiku-4.5" {
+		if err != nil || modelIDs(response) != "claude-haiku-4.5,claude-haiku-4-5" {
 			t.Fatalf("%s: models = %q, err = %v; want the stored catalogue", name, modelIDs(response), err)
 		}
 		if len(response.AuthUpdate.StorageJSON) != 0 {
@@ -149,7 +149,7 @@ func TestModelsForAuthListsAndStoresCatalog(t *testing.T) {
 		return catalogResponse(http.StatusOK, builderIDCatalog), nil
 	})
 	response, err := modelsForAuth(t, credential(t, "access", time.Now().Add(30*time.Minute), false))
-	if err != nil || modelIDs(response) != "claude-sonnet-4.5" || *calls != 1 {
+	if err != nil || modelIDs(response) != "claude-sonnet-4.5,claude-sonnet-4-5" || *calls != 1 {
 		t.Fatalf("models = %q after %d calls, err = %v", modelIDs(response), *calls, err)
 	}
 	if got := catalogOf(t, response.AuthUpdate.StorageJSON); got != "claude-sonnet-4.5" {
@@ -359,24 +359,43 @@ func TestModelsResponseExposes1MContextLengthAndThinkingSupport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(resp.Models) != 1 {
-		t.Fatalf("models = %d, want 1", len(resp.Models))
+	if len(resp.Models) != 2 {
+		t.Fatalf("models = %d, want 2 (canonical + hyphenated alias)", len(resp.Models))
 	}
-	model := resp.Models[0]
-	if model.ContextLength != 1000000 || model.InputTokenLimit != 1000000 {
-		t.Fatalf("context/input = %d/%d, want 1000000/1000000", model.ContextLength, model.InputTokenLimit)
+	if resp.Models[0].ID != "claude-sonnet-5.6" || resp.Models[1].ID != "claude-sonnet-5-6" {
+		t.Fatalf("model IDs = [%q, %q], want [claude-sonnet-5.6, claude-sonnet-5-6]", resp.Models[0].ID, resp.Models[1].ID)
 	}
-	if model.MaxCompletionTokens != 128000 || model.OutputTokenLimit != 128000 {
-		t.Fatalf("max_completion/output = %d/%d, want 128000/128000", model.MaxCompletionTokens, model.OutputTokenLimit)
-	}
-	if model.Thinking == nil || !model.Thinking.ZeroAllowed || !model.Thinking.DynamicAllowed || len(model.Thinking.Levels) != 5 {
-		t.Fatalf("thinking = %#v, want ZeroAllowed=true DynamicAllowed=true with 5 levels", model.Thinking)
-	}
-	joinedParams := strings.Join(model.SupportedParameters, ",")
-	for _, want := range []string{"reasoning_effort", "thinking", "output_config", "max_tokens"} {
-		if !strings.Contains(joinedParams, want) {
-			t.Fatalf("SupportedParameters = %v, missing %q", model.SupportedParameters, want)
+	for _, model := range resp.Models {
+		if model.ContextLength != 1000000 || model.InputTokenLimit != 1000000 {
+			t.Fatalf("%s context/input = %d/%d, want 1000000/1000000", model.ID, model.ContextLength, model.InputTokenLimit)
 		}
+		if model.MaxCompletionTokens != 128000 || model.OutputTokenLimit != 128000 {
+			t.Fatalf("%s max_completion/output = %d/%d, want 128000/128000", model.ID, model.MaxCompletionTokens, model.OutputTokenLimit)
+		}
+		if model.Thinking == nil || !model.Thinking.ZeroAllowed || !model.Thinking.DynamicAllowed || len(model.Thinking.Levels) != 5 {
+			t.Fatalf("%s thinking = %#v, want ZeroAllowed=true DynamicAllowed=true with 5 levels", model.ID, model.Thinking)
+		}
+		joinedParams := strings.Join(model.SupportedParameters, ",")
+		for _, want := range []string{"reasoning_effort", "thinking", "output_config", "max_tokens"} {
+			if !strings.Contains(joinedParams, want) {
+				t.Fatalf("%s SupportedParameters = %v, missing %q", model.ID, model.SupportedParameters, want)
+			}
+		}
+	}
+}
+
+func TestModelsResponseAliasesOnlyDottedClaudeAndDeduplicates(t *testing.T) {
+	catalogJSON := `{"models":[{"modelId":"claude-opus-5"},{"modelId":"claude-opus-5.5"},{"modelId":"claude-opus-4.6"},{"modelId":"claude-opus-4-6"},{"modelId":"gpt-5.6-sol"},{"modelId":"deepseek-3.2"}]}`
+	stubCatalog(t, func(*http.Request) (*http.Response, error) {
+		return catalogResponse(http.StatusOK, catalogJSON), nil
+	})
+	resp, err := modelsForAuth(t, credential(t, "access", time.Now().Add(30*time.Minute), false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "claude-opus-5,claude-opus-5.5,claude-opus-5-5,claude-opus-4.6,claude-opus-4-6,gpt-5.6-sol,deepseek-3.2"
+	if got := modelIDs(resp); got != want {
+		t.Fatalf("models = %q, want %q", got, want)
 	}
 }
 
@@ -411,7 +430,7 @@ func TestListAvailableModelsFallsBackToBearerRPCOn403FeatureNotSupported(t *test
 	if err != nil {
 		t.Fatalf("expected bearer RPC fallback to succeed, got: %v", err)
 	}
-	if !rpcCalled || modelIDs(resp) != "claude-sonnet-5.6" {
+	if !rpcCalled || modelIDs(resp) != "claude-sonnet-5.6,claude-sonnet-5-6" {
 		t.Fatalf("rpcCalled=%v models=%q", rpcCalled, modelIDs(resp))
 	}
 }
@@ -430,7 +449,7 @@ func TestModelsForAuthReusesPeerCatalogOnFeatureNotSupported(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected peer catalog fallback on FEATURE_NOT_SUPPORTED, got: %v", err)
 	}
-	if modelIDs(resp) != "claude-sonnet-5.6" {
-		t.Fatalf("models = %q, want claude-sonnet-5.6", modelIDs(resp))
+	if modelIDs(resp) != "claude-sonnet-5.6,claude-sonnet-5-6" {
+		t.Fatalf("models = %q, want claude-sonnet-5.6,claude-sonnet-5-6", modelIDs(resp))
 	}
 }

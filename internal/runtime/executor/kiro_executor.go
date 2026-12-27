@@ -875,7 +875,7 @@ func (e *KiroExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req
 		return resp, err
 	}
 
-	kiroModelID := e.mapModelToKiro(req.Model)
+	kiroModelID := e.mapModelToKiroForAuth(auth, req.Model)
 	applyModelSuffixEffort(req.Model, &opts)
 	if err := prepareModelCapability(auth, kiroModelID, req.Payload, &opts); err != nil {
 		return resp, err
@@ -1141,7 +1141,7 @@ func (e *KiroExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 		return nil, err
 	}
 
-	kiroModelID := e.mapModelToKiro(req.Model)
+	kiroModelID := e.mapModelToKiroForAuth(auth, req.Model)
 	applyModelSuffixEffort(req.Model, &opts)
 	if err := prepareModelCapability(auth, kiroModelID, req.Payload, &opts); err != nil {
 		return nil, err
@@ -1449,9 +1449,27 @@ func effectiveGenerateProfileARN(auth *cliproxyauth.Auth, profileArn string) str
 // mapModelToKiro returns the exact model advertised by Kiro. Clients and
 // CLIProxyAPI may append a thinking suffix like (high) or a 1M context tag
 // like [1m]; those are transport metadata and are not part of the upstream
-// model ID.
+// model ID. Hyphenated Claude version aliases (such as claude-sonnet-5-6) are
+// mapped back to Kiro's dotted canonical ID (claude-sonnet-5.6).
 func (e *KiroExecutor) mapModelToKiro(model string) string {
+	return e.mapModelToKiroForAuth(nil, model)
+}
+
+func (e *KiroExecutor) mapModelToKiroForAuth(auth *cliproxyauth.Auth, model string) string {
 	base, _ := stripModelSuffixes(model)
+	if auth != nil {
+		if _, ok := modelcapabilities.ForAuth(auth.ID, base); ok {
+			return base
+		}
+	}
+	if canonical, ok := modelcapabilities.CanonicalizeClaudeAlias(base); ok {
+		if auth == nil || !modelcapabilities.HasAuth(auth.ID) {
+			return canonical
+		}
+		if _, ok := modelcapabilities.ForAuth(auth.ID, canonical); ok {
+			return canonical
+		}
+	}
 	return base
 }
 

@@ -384,7 +384,7 @@ func Snapshot() []Capability {
 				current.DefaultEffort = ""
 			}
 			current.ThinkingTypes = intersectLevels(current.ThinkingTypes, next.ThinkingTypes)
-			if !current.SupportsThinkingType(current.DefaultThinkingType) {
+			if current.DefaultThinkingType != next.DefaultThinkingType || !current.SupportsThinkingType(current.DefaultThinkingType) {
 				current.DefaultThinkingType = ""
 			}
 			current.InputTokenLimit = minimumPositive(current.InputTokenLimit, next.InputTokenLimit)
