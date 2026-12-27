@@ -154,8 +154,8 @@ func getKiroPooledHTTPClient() *http.Client {
 			// TLS handshake timeout
 			TLSHandshakeTimeout: 10 * time.Second,
 
-			// Response header timeout
-			ResponseHeaderTimeout: 30 * time.Second,
+			// Response header timeout (120s accommodates 1M-context prefill latency)
+			ResponseHeaderTimeout: 120 * time.Second,
 
 			// Expect 100-continue timeout
 			ExpectContinueTimeout: 1 * time.Second,
@@ -903,6 +903,16 @@ func (e *KiroExecutor) executeWithRetry(ctx context.Context, auth *cliproxyauth.
 	}
 	url := endpoint.URL
 	kiroPayload, _ := buildKiroPayloadForFormat(body, kiroModelID, profileArn, endpoint.Origin, from, opts.Metadata)
+	requestedModel := payloadRequestedModel(opts, req.Model)
+	effortLabel := logEffortLabel(opts.Metadata)
+	var authIDForLog string
+	if auth != nil {
+		authIDForLog = auth.ID
+	}
+	credLabel := logCredentialLabel(authIDForLog, tokenKey)
+	requestStarted := time.Now()
+	log.Infof("kiro: request start (stream=false credential=%s model=%s kiro_model=%s effort=%s endpoint=%s payload_bytes=%d)",
+		credLabel, requestedModel, kiroModelID, effortLabel, endpoint.Name, len(kiroPayload))
 
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(kiroPayload))
@@ -1092,6 +1102,9 @@ func (e *KiroExecutor) executeWithRetry(ctx context.Context, auth *cliproxyauth.
 			}
 		}()
 
+		log.Infof("kiro: upstream connected (stream=false credential=%s model=%s status=%d ttfb=%s)",
+			credLabel, requestedModel, httpResp.StatusCode, time.Since(requestStarted).Round(time.Millisecond))
+
 		content, reasoning, toolUses, usageInfo, contextPercentage, stopReason, err := e.parseEventStream(httpResp.Body)
 		if err != nil {
 			recordAPIResponseError(ctx, e.cfg, err)
@@ -1100,13 +1113,14 @@ func (e *KiroExecutor) executeWithRetry(ctx context.Context, auth *cliproxyauth.
 
 		appendAPIResponseChunk(ctx, e.cfg, []byte(content))
 		usageInfo = completeKiroUsage(usageInfo, contextPercentage, kiroContextWindow(auth, kiroModelID), content, reasoning, toolUses)
+		log.Infof("kiro: request completed (stream=false credential=%s model=%s elapsed=%s stop_reason=%s input_tokens=%d output_tokens=%d)",
+			credLabel, requestedModel, time.Since(requestStarted).Round(100*time.Millisecond), stopReason, usageInfo.InputTokens, usageInfo.OutputTokens)
 
 		// Build response in Claude format for Kiro translator
 		// stopReason is extracted from upstream response by parseEventStream
 		for i := range toolUses {
 			toolUses[i].Name = aliases.original(toolUses[i].Name)
 		}
-		requestedModel := payloadRequestedModel(opts, req.Model)
 		kiroResponse := kiroclaude.BuildClaudeResponse(content, reasoning, toolUses, requestedModel, usageInfo, stopReason)
 		out := sdktranslator.TranslateNonStream(ctx, to, from, requestedModel, bytes.Clone(opts.OriginalRequest), body, kiroResponse, nil)
 		resp = cliproxyexecutor.Response{Payload: []byte(out)}
@@ -1172,6 +1186,16 @@ func (e *KiroExecutor) executeStreamWithRetry(ctx context.Context, auth *cliprox
 	}
 	url := endpoint.URL
 	kiroPayload, _ := buildKiroPayloadForFormat(body, kiroModelID, profileArn, endpoint.Origin, from, opts.Metadata)
+	requestedModel := payloadRequestedModel(opts, req.Model)
+	effortLabel := logEffortLabel(opts.Metadata)
+	var authIDForLog string
+	if auth != nil {
+		authIDForLog = auth.ID
+	}
+	credLabel := logCredentialLabel(authIDForLog, tokenKey)
+	requestStarted := time.Now()
+	log.Infof("kiro: request start (stream=true credential=%s model=%s kiro_model=%s effort=%s endpoint=%s payload_bytes=%d)",
+		credLabel, requestedModel, kiroModelID, effortLabel, endpoint.Name, len(kiroPayload))
 
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(kiroPayload))
@@ -1341,6 +1365,9 @@ func (e *KiroExecutor) executeStreamWithRetry(ctx context.Context, auth *cliprox
 			}
 			return nil, statusErr{code: httpResp.StatusCode, msg: summary}
 		}
+
+		log.Infof("kiro: upstream stream connected (credential=%s model=%s status=%d ttfb=%s)",
+			credLabel, requestedModel, httpResp.StatusCode, time.Since(requestStarted).Round(time.Millisecond))
 
 		out := make(chan cliproxyexecutor.StreamChunk)
 
@@ -2295,6 +2322,9 @@ func (e *KiroExecutor) streamToChannelWithAliases(ctx context.Context, body io.R
 	var messageStart []byte
 	isTextBlockOpen := false
 	var trace streamFrameTrace
+	progress := newStreamProgressTracker(streamTraceLabel(ctx), model)
+	progress.start()
+	defer progress.stop()
 
 	// emitMessageStart opens the Anthropic message exactly once. message_delta
 	// and message_stop are meaningless before it: a client that receives a
@@ -2326,6 +2356,7 @@ func (e *KiroExecutor) streamToChannelWithAliases(ctx context.Context, body io.R
 	for {
 		select {
 		case <-ctx.Done():
+			progress.logSummary("canceled", "", totalUsage, ctx.Err())
 			out <- cliproxyexecutor.StreamChunk{Err: normalizeTransportError(ctx.Err())}
 			return false
 		default:
@@ -2333,8 +2364,12 @@ func (e *KiroExecutor) streamToChannelWithAliases(ctx context.Context, body io.R
 
 		msg, eventErr := e.readEventStreamMessage(reader)
 		if eventErr != nil {
-			// Log the error
-			log.Errorf("kiro: streamToChannel error: %v", eventErr)
+			if errors.Is(eventErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+				progress.logSummary("canceled", "", totalUsage, ctx.Err())
+			} else {
+				log.Errorf("kiro: streamToChannel error: %v", eventErr)
+				progress.logSummary("error", "", totalUsage, eventErr)
+			}
 
 			// Send error to channel for client notification
 			out <- cliproxyexecutor.StreamChunk{Err: normalizeTransportError(eventErr)}
@@ -2345,13 +2380,16 @@ func (e *KiroExecutor) streamToChannelWithAliases(ctx context.Context, body io.R
 			// An incomplete tool event is a malformed upstream response. Do not
 			// repair or invent arguments that the model did not send.
 			if currentToolUse != nil && !processedIDs[currentToolUse.ToolUseID] {
-				out <- cliproxyexecutor.StreamChunk{Err: streamStatusError("upstream ended", fmt.Sprintf("upstream ended during tool call %q", aliases.original(currentToolUse.Name)))}
+				err := streamStatusError("upstream ended", fmt.Sprintf("upstream ended during tool call %q", aliases.original(currentToolUse.Name)))
+				progress.logSummary("error", "", totalUsage, err)
+				out <- cliproxyexecutor.StreamChunk{Err: err}
 				return false
 			}
 
 			break
 		}
 		trace.record(msg)
+		progress.recordFrame(msg.EventType)
 		if err := eventStreamException(msg); err != nil {
 			if contentBlockIndex < 0 {
 				log.Warnf("kiro: stream ended without a content block (credential=%s model=%s): %s", streamTraceLabel(ctx), model, &trace)
@@ -2582,6 +2620,7 @@ func (e *KiroExecutor) streamToChannelWithAliases(ctx context.Context, body io.R
 				}
 			}
 			if contentDelta != "" {
+				progress.recordText(len(contentDelta))
 				outputForUsage.WriteString(contentDelta)
 				if !isTextBlockOpen {
 					contentBlockIndex++
@@ -2618,6 +2657,7 @@ func (e *KiroExecutor) streamToChannelWithAliases(ctx context.Context, body io.R
 				}
 
 				hasToolUses = true
+				progress.recordToolStart()
 				outputForUsage.WriteString("\n")
 				outputForUsage.WriteString(toolName)
 				// Close text block if open before starting tool_use block
@@ -2740,6 +2780,7 @@ func (e *KiroExecutor) streamToChannelWithAliases(ctx context.Context, body io.R
 				}
 			}
 			if thinkingText != "" {
+				progress.recordThinking(len(thinkingText))
 				outputForUsage.WriteString(thinkingText)
 				thinkingEvent := kiroclaude.BuildClaudeThinkingDeltaEvent(thinkingText, thinkingBlockIndex)
 				sseData := sdktranslator.TranslateStream(ctx, sdktranslator.FromString("kiro"), targetFormat, model, originalReq, claudeBody, thinkingEvent, &translatorParam)
@@ -2821,6 +2862,7 @@ func (e *KiroExecutor) streamToChannelWithAliases(ctx context.Context, body io.R
 			// Input fragments are forwarded as they arrive: a large tool input
 			// otherwise leaves the client without an event until it is complete.
 			if step.Started {
+				progress.recordToolStart()
 				outputForUsage.WriteString("\n")
 				outputForUsage.WriteString(step.Name)
 				outputForUsage.WriteString("\n")
@@ -2849,6 +2891,7 @@ func (e *KiroExecutor) streamToChannelWithAliases(ctx context.Context, body io.R
 			}
 
 			if step.Fragment != "" {
+				progress.recordToolInput(len(step.Fragment))
 				outputForUsage.WriteString(step.Fragment)
 				inputDelta := kiroclaude.BuildClaudeInputJsonDeltaEvent(step.Fragment, contentBlockIndex)
 				sseData := sdktranslator.TranslateStream(ctx, sdktranslator.FromString("kiro"), targetFormat, model, originalReq, claudeBody, inputDelta, &translatorParam)
@@ -3050,9 +3093,9 @@ func (e *KiroExecutor) streamToChannelWithAliases(ctx context.Context, body io.R
 					eventType, totalUsage.InputTokens, totalUsage.OutputTokens, totalUsage.TotalTokens)
 			}
 
-			// Log unknown event types for debugging (to discover new event formats)
+			// Log unknown event types once per stream (event type and keys only, never values)
 			if eventType != "" {
-				log.Debugf("kiro: streamToChannel unknown event type: %s", eventType)
+				progress.recordUnknownEvent(eventType, event)
 			}
 		}
 
@@ -3176,6 +3219,7 @@ func (e *KiroExecutor) streamToChannelWithAliases(ctx context.Context, body io.R
 			out <- cliproxyexecutor.StreamChunk{Payload: append(bytes.Clone(chunk), '\n', '\n')}
 		}
 	}
+	progress.logSummary("completed", stopReason, totalUsage, nil)
 	return true
 }
 

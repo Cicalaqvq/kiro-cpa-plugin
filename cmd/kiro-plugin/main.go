@@ -2308,6 +2308,7 @@ func pumpStream(streamID string, chunks <-chan coreexec.StreamChunk, cancel cont
 		err := streamEmit(streamID, chunk.Payload)
 		emitting = false
 		if err != nil {
+			logrus.Infof("kiro: host closed stream %s (client likely disconnected/canceled): %v", streamID, err)
 			return
 		}
 	}
