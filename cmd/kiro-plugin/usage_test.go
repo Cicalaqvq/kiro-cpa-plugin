@@ -1828,11 +1828,12 @@ func TestUsageViewSplitsCreditPoolsIntoTheirOwnRows(t *testing.T) {
 	if len(unknown) != 1 || unknown[0].Grants != 1 || unknown[0].AmountKnown {
 		t.Fatalf("an unreadable grant must still be a row: %+v", unknown)
 	}
-	// The fleet total counts the plan ceiling only: adding a 500 trial allowance
-	// or a 150 bonus into a 50 limit would state a ceiling nobody has.
+	// The fleet total sums all active (non-expired) pools with known amounts:
+	// plan (0.51 / 50) + active bonuses (150) + active overage credits (45),
+	// excluding the EXPIRED 500 trial allowance.
 	totals := newUsageTotals([]usageAccountView{account})
-	if totals.Limit != 50 || totals.Used != 0.51 {
-		t.Fatalf("granted pools must stay out of the plan ceiling: %+v", totals)
+	if totals.Limit != 245 || totals.Used != 0.51 || math.Abs(totals.Remaining-244.49) > 1e-6 {
+		t.Fatalf("active pools must be totalled while excluding expired trial: %+v", totals)
 	}
 	if totals.TrialLimit != 500 || totals.TrialUsed != 0.05 || totals.BonusTotal != 150 || totals.OverageCredit != 45 {
 		t.Fatalf("granted pools must be totalled on their own: %+v", totals)
@@ -2102,8 +2103,8 @@ func TestUsageViewParsesMeteredKiroBonusGrants(t *testing.T) {
 	}
 
 	totals := newUsageTotals([]usageAccountView{account})
-	if totals.Limit != 1000 || totals.Used != 12.5 {
-		t.Fatalf("bonus pools must stay out of plan totals: %+v", totals)
+	if totals.Limit != 11500 || totals.Used != 90.22 || math.Abs(totals.Remaining-11409.78) > 1e-6 {
+		t.Fatalf("active bonus pools must be included in fleet totals: %+v", totals)
 	}
 	if !totals.BonusHasShare || totals.BonusUsed != 77.72 || totals.BonusTotal != 10500 {
 		t.Fatalf("bonus fleet totals: %+v", totals)
@@ -2146,5 +2147,59 @@ func TestUsageViewParsesMeteredKiroBonusGrants(t *testing.T) {
 	}
 	if strings.Contains(enHTML, "amount not reported") || strings.Contains(enHTML, "!trial_") || strings.Contains(enHTML, "!quota_") {
 		t.Fatalf("en page rendered fallback or unresolved key: %s", enHTML)
+	}
+}
+
+func TestUsageTotalsIncludeActiveBonusesAndExcludeExpired(t *testing.T) {
+	usage := &usageLimitsResponse{}
+	body := `{"subscriptionInfo":{"subscriptionTitle":"KIRO PRO","type":"Q_DEVELOPER_STANDALONE_PRO"},
+	"usageBreakdownList":[{"displayNamePlural":"Credits","resourceType":"CREDIT","unit":"INVOCATIONS","currency":"USD",
+	"currentUsageWithPrecision":177,"usageLimitWithPrecision":177,
+	"nextDateReset":"2027-01-01T00:00:00Z",
+	"bonuses":[
+		{"bonusCode":"KIRO_HOLIDAY","displayName":"Kiro holiday credits","usageLimit":10000,"currentUsage":136.31,"status":"ACTIVE","expiresAt":"2027-02-01T00:00:00Z"},
+		{"bonusCode":"FIRST_UPGRADE_TRIAL","displayName":"Trial credits","usageLimit":500,"currentUsage":0,"status":"ACTIVE","expiresAt":"2027-12-26T00:00:00Z"},
+		{"bonusCode":"OLD_PROMO","displayName":"Old promo","usageLimit":999,"currentUsage":0,"status":"EXPIRED","expiresAt":"2026-01-01T00:00:00Z"}
+	]}]}`
+	if err := json.Unmarshal([]byte(body), usage); err != nil {
+		t.Fatal(err)
+	}
+	account := usageView("pro@example.com", usage, time.Date(2026, 12, 29, 7, 15, 0, 0, time.UTC))
+	totals := newUsageTotals([]usageAccountView{account})
+	if totals.Used != 313.31 || totals.Limit != 10677 || math.Abs(totals.Remaining-10363.69) > 1e-6 {
+		t.Fatalf("totals = %+v, want 313.31 / 10677 (remaining 10363.69)", totals)
+	}
+	wantPct := 313.31 / 10677 * 100
+	if math.Abs(totals.Percent-wantPct) > 1e-6 {
+		t.Fatalf("totals.Percent = %v, want %v", totals.Percent, wantPct)
+	}
+
+	zhPage, err := renderUsagePage(newUsagePageView([]usageAccountView{account}, usagePageOptions{Lang: usageLangZH}, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	zhHTML := string(zhPage)
+	for _, want := range []string{
+		`>313.31<`, `/ 10677`, `>10363.69<`, `2.9%`, `>总额度<`,
+		`data-share="2.9344"`, `data-remaining="10363.6900"`,
+	} {
+		if !strings.Contains(zhHTML, want) {
+			t.Fatalf("zh-CN page missing %q: %s", want, zhHTML)
+		}
+	}
+	if strings.Contains(zhHTML, `<span class="badge full">`) {
+		t.Fatalf("top summary badge must not be marked full when active bonuses remain: %s", zhHTML)
+	}
+
+	enPage, err := renderUsagePage(newUsagePageView([]usageAccountView{account}, usagePageOptions{Lang: usageLangEN}, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	enHTML := string(enPage)
+	if !strings.Contains(enHTML, `>All credits<`) {
+		t.Fatalf("en page missing All credits total label: %s", enHTML)
+	}
+	if strings.Contains(enHTML, "!quota_") {
+		t.Fatalf("en page rendered unresolved key: %s", enHTML)
 	}
 }

@@ -70,6 +70,7 @@ var usagePageTextPacks = map[string]usagePageText{
 		"per_unit":              "per {unit}",
 		"col_quota":             "Credit pool",
 		"quota_plan":            "Plan credits",
+		"quota_total":           "All credits",
 		"quota_trial":           "Free trial",
 		"quota_bonus":           "Bonus credits",
 		"quota_overage_credit":  "Overage credits",
@@ -173,6 +174,7 @@ var usagePageTextPacks = map[string]usagePageText{
 		"per_unit":              "mỗi {unit}",
 		"col_quota":             "Loại credit",
 		"quota_plan":            "Credit của gói",
+		"quota_total":           "Tổng credit",
 		"quota_trial":           "Dùng thử miễn phí",
 		"quota_bonus":           "Credit được tặng",
 		"quota_overage_credit":  "Credit vượt hạn",
@@ -276,6 +278,7 @@ var usagePageTextPacks = map[string]usagePageText{
 		"per_unit":              "每 {unit}",
 		"col_quota":             "额度池",
 		"quota_plan":            "套餐额度",
+		"quota_total":           "总额度",
 		"quota_trial":           "免费试用",
 		"quota_bonus":           "赠送额度",
 		"quota_overage_credit":  "超额额度",
@@ -422,7 +425,26 @@ type usagePageView struct {
 	GeneratedAt string
 }
 
-// newUsageTotals folds every bucket of every account into one row.
+// bucketCountsTowardTotal reports whether a credit pool contributes to usable
+// fleet/account totals. Expired pools are excluded so unused expired allowances
+// do not inflate remaining capacity.
+func bucketCountsTowardTotal(bucket usageBucketView) bool {
+	if strings.EqualFold(strings.TrimSpace(bucket.StatusRaw), "EXPIRED") {
+		return false
+	}
+	switch bucket.Kind {
+	case "", usageKindPlan:
+		return true
+	case usageKindTrial:
+		return bucket.Limit > 0 || bucket.Used > 0
+	case usageKindBonus, usageKindOverageCredit:
+		return bucket.AmountKnown && (bucket.Limit > 0 || bucket.Used > 0 || bucket.Remaining > 0)
+	default:
+		return false
+	}
+}
+
+// newUsageTotals folds every active credit pool of every account into one row.
 func newUsageTotals(accounts []usageAccountView) usagePageTotals {
 	totals := usagePageTotals{}
 	for _, account := range accounts {
@@ -431,40 +453,35 @@ func newUsageTotals(accounts []usageAccountView) usagePageTotals {
 		}
 		totals.Accounts++
 		for _, bucket := range account.Buckets {
-			// A row that is not the plan ceiling adds to its own pool only. An
-			// empty Kind is a plan bucket: that is what a caller building a view
-			// by hand means, and what every stored view carried before the pools
-			// became their own rows.
+			// Record per-pool breakdown figures alongside the combined active total.
 			switch bucket.Kind {
 			case usageKindTrial:
 				totals.TrialUsed += bucket.Used
 				totals.TrialLimit += bucket.Limit
-				continue
 			case usageKindBonus:
 				totals.BonusTotal += bucket.Limit
 				if bucket.HasShare {
 					totals.BonusUsed += bucket.Used
 					totals.BonusHasShare = true
 				}
-				continue
 			case usageKindOverageCredit:
 				totals.OverageCredit += bucket.Limit
 				if bucket.HasShare {
 					totals.OverageCreditUsed += bucket.Used
 					totals.OverageCreditHasShare = true
 				}
+			default:
+				totals.Overage += bucket.Overage
+				totals.OverageCap += bucket.OverageCap
+				totals.OverageCharges += bucket.OverageCharges
+			}
+			if !bucketCountsTowardTotal(bucket) {
 				continue
 			}
 			totals.HasFigures = true
 			totals.Used += bucket.Used
 			totals.Limit += bucket.Limit
 			totals.Remaining += bucket.Remaining
-			totals.Overage += bucket.Overage
-			totals.OverageCap += bucket.OverageCap
-			totals.OverageCharges += bucket.OverageCharges
-			// The pools are summed from their own rows above, never from the copy
-			// the plan bucket keeps for its detail block, or a granted credit
-			// would be counted twice.
 			if unit := strings.TrimSpace(bucket.Unit); unit != "" {
 				switch {
 				case totals.Unit == "":
@@ -687,15 +704,36 @@ func usageAccountGroup(account usageAccountView) string {
 	}
 }
 
-// usagePlanBucket returns the account's plan pool, the one its share, remaining
-// and reset sort on, or nil when AWS reported none.
+// usagePlanBucket returns the account's combined active credit totals for
+// sorting (share, remaining) along with its plan reset timestamp, or nil when
+// the account has no active quota pools to sort on.
 func usagePlanBucket(account usageAccountView) *usageBucketView {
-	for index := range account.Buckets {
-		if account.Buckets[index].Kind == usageKindPlan && account.Buckets[index].HasShare {
-			return &account.Buckets[index]
+	var used, limit, remaining float64
+	var reset string
+	found := false
+	for _, bucket := range account.Buckets {
+		if !bucketCountsTowardTotal(bucket) {
+			continue
 		}
+		if bucket.Kind == usageKindPlan && !bucket.HasShare {
+			continue
+		}
+		used += bucket.Used
+		limit += bucket.Limit
+		remaining += bucket.Remaining
+		if bucket.Kind == usageKindPlan && reset == "" && bucket.Reset != "" {
+			reset = bucket.Reset
+		}
+		found = true
 	}
-	return nil
+	if !found {
+		return nil
+	}
+	percent := 0.0
+	if limit > 0 {
+		percent = math.Max(0, math.Min(100, used/limit*100))
+	}
+	return &usageBucketView{Used: used, Limit: limit, Remaining: remaining, Percent: percent, Reset: reset}
 }
 
 // usageSearchText is what the toolbar's search matches: the names a reader

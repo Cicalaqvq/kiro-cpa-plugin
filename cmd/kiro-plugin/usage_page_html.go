@@ -1176,7 +1176,7 @@ const usageViewHTML = `<div class="kiro-view" lang="{{.Options.Lang}}" data-text
         <tr>
           <td data-label="{{text "total_row"}}">{{text "total_row"}}<span class="sub">{{accountCount $totals.Accounts}}</span></td>
           <td data-label="{{text "col_plan"}}"><span class="none">&mdash;</span></td>
-          <td data-label="{{text "col_quota"}}">{{text "quota_plan"}}</td>
+          <td data-label="{{text "col_quota"}}">{{text "quota_total"}}</td>
           <td class="num" data-label="{{text "col_used"}}"><span class="pair">{{formatNumber $totals.Used}}<span class="sep"> / {{formatNumber $totals.Limit}}</span></span></td>
           <td class="num" data-label="{{text "col_percent"}}">
             <span class="gauge">
