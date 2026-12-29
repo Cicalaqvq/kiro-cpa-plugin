@@ -1,6 +1,10 @@
+English | [简体中文](README.zh-CN.md)
+
 # Kiro plugin for CLIProxyAPI
 
 Standalone native cross-platform plugin that connects CLIProxyAPI to Kiro accounts through the CPA plugin ABI.
+
+## Overview
 
 The plugin:
 
@@ -14,77 +18,82 @@ The plugin:
 - supports streaming, tool calls, token refresh, multiple accounts, and failover;
 - forwards client-executed function tools, bounds their descriptions to Kiro's upstream limit, and omits server-side tools that Kiro cannot execute;
 - preserves system and developer instructions exactly once as user text, because the upstream `systemPrompt` field is feature-gated;
-- provides a `Kiro Usage` page for subscription usage, with per-account reload and an Add account dialog.
+- provides a `Kiro Usage` page for subscription usage, with per-account reload and an `Add account` dialog.
 
-`Kiro` is the name shown in the CLIProxyAPI interface. The provider ID stays `kiro`; the plugin ID, library filename, and `plugins.configs` key are `kiro-ha` (see [Build](#build)).
+`Kiro` is the name shown in the CLIProxyAPI interface. The provider ID stays `kiro`. The plugin ID, library filename, and `plugins.configs` key are `kiro-ha`.
 
 ## Requirements
 
-- CLIProxyAPI 7.2.151 or later (built against plugin SDK v7.2.151, RPC schema 5; runs in production on 8.0.42)
-- Windows amd64, Linux amd64, Linux arm64, macOS amd64, or macOS arm64
-- Go 1.26
-- A C compiler available to CGO
-- A Kiro account connected through one of the supported methods
+- CLIProxyAPI `7.2.151` or later, built against plugin SDK v7.2.151 and RPC schema 5; `8.0.42` or later is recommended for full `Retry-After` cooldown support
+- Prebuilt release targets: Windows amd64, Linux amd64, Linux arm64
+- Local source build targets: macOS amd64 and macOS arm64, requiring Go 1.26 and a C compiler for CGO
+- A Kiro account connected through one of the supported sign-in methods
 
-## Build
+## Installation Guide for Humans
+
+CLIProxyAPI looks for plugins in `<plugins.dir>/<os>/<arch>`, then directly in `<plugins.dir>`, and derives the plugin ID from the binary filename.
+
+### Pre-check
+
+1. Confirm your CLIProxyAPI version is `7.2.151` or later.
+2. Check `<plugins.dir>` for any existing plugin that registers provider `kiro`, such as `kiro.dll`, `kiro.so`, or `kiro.dylib`. Move that file out of `<plugins.dir>` before installing `kiro-ha`. Two libraries registering the same provider are both loaded and the later one silently wins.
+
+### Step 1: Stop CLIProxyAPI and back up
+
+Stop the running CLIProxyAPI process. CPA does not hot-reload a replaced binary while running, and Windows locks loaded `.dll` files. Back up `config.yaml` and any previous plugin binary before continuing.
+
+### Step 2: Download and verify
+
+Open [GitHub Releases](https://github.com/Cicalaqvq/kiro-cpa-plugin/releases) and download the archive and matching `.sha256` file for your platform:
+
+| Platform | Release Archive | Binary Inside |
+| --- | --- | --- |
+| Windows amd64 | `kiro-ha-windows-amd64.zip` | `kiro-ha.dll` |
+| Linux amd64 | `kiro-ha-linux-amd64.tar.gz` | `kiro-ha.so` |
+| Linux arm64 | `kiro-ha-linux-arm64.tar.gz` | `kiro-ha.so` |
+| macOS amd64 / arm64 | Build from source | `kiro-ha.dylib` |
+
+Verify the checksum before extracting:
+
+Linux:
 
 ```bash
-go test ./...
-go vet ./...
-CGO_ENABLED=1 go build -trimpath -buildmode=c-shared \
-  -ldflags "-X github.com/nguyenha935/kiro-cpa-plugin/internal/auth/kiro.clientVersion=3.14.0 -X main.pluginVersion=<version>" \
-  -o package/kiro-ha.so ./cmd/kiro-plugin
-sha256sum package/kiro-ha.so > package/kiro-ha.so.sha256
+sha256sum -c kiro-ha-linux-amd64.tar.gz.sha256
 ```
 
-On Windows use the same flags with `-o package/kiro-ha.dll`, on macOS `-o package/kiro-ha.dylib`. The two `-ldflags -X` values are what the release workflow pins: `clientVersion` is the Kiro CLI release the plugin identifies as, and `pluginVersion` is reported to CPA as the plugin version (it defaults to `dev` when omitted).
+Windows PowerShell:
 
-The GitHub Actions workflow tests Windows, Linux and macOS, then publishes archives for Windows amd64, Linux amd64, Linux arm64, macOS amd64 and macOS arm64 on every `v*` tag. Each archive and plugin binary has a SHA-256 checksum. Linux packages contain `kiro-ha.so`, Windows packages `kiro-ha.dll`, and macOS packages `kiro-ha.dylib`.
+```powershell
+Get-FileHash -Algorithm SHA256 .\kiro-ha-windows-amd64.zip
+Get-Content .\kiro-ha-windows-amd64.zip.sha256
+```
 
-The library is named `kiro-ha` because CLIProxyAPI derives the plugin ID from the file name and the official plugin store already publishes a plugin with ID `kiro`. Keeping a distinct ID means a store install of that plugin cannot overwrite this binary. The provider name stays `kiro`, so credential files, `oauth-model-alias` and `oauth-excluded-models` entries are unchanged.
+### Step 3: Place the binary
 
-## Install
+Extract the archive and copy the shared library into `<plugins.dir>/<os>/<arch>/` or directly into `<plugins.dir>/`:
 
-CLIProxyAPI looks for plugins in `<plugins.dir>/<os>/<arch>` (for example `plugins/linux/amd64`), then in `<plugins.dir>` itself, and takes the plugin ID from the file name.
+- Windows amd64: `plugins/windows/amd64/kiro-ha.dll`
+- Linux amd64: `plugins/linux/amd64/kiro-ha.so`
+- Linux arm64: `plugins/linux/arm64/kiro-ha.so`
+- macOS amd64 / arm64: `plugins/darwin/amd64/kiro-ha.dylib` or `plugins/darwin/arm64/kiro-ha.dylib`
 
-1. Stop CLIProxyAPI. CPA does not notice a file replaced under the same name while it runs, so a new build takes effect only after a restart.
-2. Back up the existing binary and `config.yaml`.
-3. Check the downloaded archive against the release's `checksums.txt` (`sha256sum -c --ignore-missing checksums.txt`), then copy `kiro-ha.so` on Linux, `kiro-ha.dll` on Windows or `kiro-ha.dylib` on macOS into the plugin directory.
-4. Enable the plugin in `config.yaml`:
+Keep the filename as `kiro-ha.dll`, `kiro-ha.so`, or `kiro-ha.dylib`.
 
-   ```yaml
-   plugins:
-     enabled: true
-     dir: plugins
-     configs:
-       kiro-ha:
-         enabled: true
-         priority: 1
-   ```
+### Step 4: Enable in `config.yaml`
 
-5. Start CLIProxyAPI. The log shows `plugin registered plugin_id=kiro-ha plugin_name=Kiro version=<version>`.
+Add or update the `plugins` section in `config.yaml`:
 
-When upgrading from a build named `kiro.so`, move the old file out of the plugin directory first: two libraries registering the same provider are both loaded and the later one silently wins. To roll back, put the backed-up binary back under the same name and restart CLIProxyAPI.
+```yaml
+plugins:
+  enabled: true
+  dir: plugins
+  configs:
+    kiro-ha:
+      enabled: true
+      priority: 1
+```
 
-Every sign-in method is stored as a standard CPA Authentication File; API keys are deliberately not stored in `config.yaml`.
-
-### Sign in
-
-There are two ways in. The quickest is `Add account` on the [Kiro Usage](#kiro-usage) page, which signs in without leaving the page. The other is the OAuth page of the Management Center: press `Start Kiro Login`, then `Open Link`. The link opens the plugin's sign-in page (`/v0/resource/plugins/kiro-ha/login`) in a new tab. Choose a method there; the Kiro card on the OAuth page finishes on its own. Nothing needs to be pasted into the card's Callback URL field.
-
-The page submits the method to the authenticated `POST /v0/management/plugins/kiro/connect` route, so API keys, refresh tokens and imported JSON only travel through CPA's Management API. The sign-in page is a static shell like the Usage page: it reads the key the Management Center keeps when it signs in with “Remember password” ticked, or asks for it and holds it in memory only. The sign-in state that `StartLogin` issues travels in the URL fragment, which the browser never sends to the server.
-
-Builder ID and IAM Identity Center use Kiro CLI's remote device flow, so they also work in containers and on hosts without a browser. The sign-in page displays only the real AWS verification URL and device code. The plugin identifies itself as the pinned Kiro CLI version and reports the real operating system and architecture; it does not fabricate a machine identifier or depend on Windows `MachineGuid`.
-
-### Clients
-
-By default, the sign-in link uses the scheme and host from CPA's callback URL, such as `http://127.0.0.1:8317`, so both the local Management Center and EasyCLIProxyAPI receive a valid absolute URL without extra configuration.
-
-| Client | Setup |
-| --- | --- |
-| Local Management Center | None. |
-| EasyCLIProxyAPI on the same host | None; enter the management key on the sign-in page if prompted. |
-| Remote CPA | Set `login_base_url` to the external origin such as `https://cpa.example.com`, or set `login_base_url: relative` to keep links relative to the Management Center. |
+If CPA runs on a remote host or behind a reverse proxy, add `login_base_url` under `kiro-ha`:
 
 ```yaml
 plugins:
@@ -93,54 +102,181 @@ plugins:
       login_base_url: https://cpa.example.com
 ```
 
-Give the scheme and host only, or `relative`. A value with a path, query, fragment or user name is ignored with a warning in the CPA log, and the link falls back to the callback URL origin. CPA applies the setting when it reloads its configuration, without a restart. To clear an explicit override, remove the key and restart CPA.
+You can also set `login_base_url: relative` to keep sign-in links relative to the Management Center.
 
-The page opens outside EasyCLIProxyAPI, so it asks for the management key; EasyCLIProxyAPI shows the key in its settings under 管理密钥. EasyCLIProxyAPI's quota view covers only its built-in providers and shows no Kiro usage; open the [Kiro Usage](#kiro-usage) page for that.
+### Step 5: Start and verify
 
-### Proxy
+Start CLIProxyAPI and check the startup log for:
 
-Every request the plugin makes goes through a proxy chosen in CPA's own order: `proxy_url` in the credential file, then the global `proxy-url` in `config.yaml`, then `HTTPS_PROXY`/`HTTP_PROXY` from the environment of the CPA process. This covers generation, quota and model reads, profile discovery, token refresh and sign-in. The global setting is applied as each request is built and is never written into a credential, so changing or removing it takes effect for every Kiro account once CPA reloads its configuration and next refreshes or reloads a credential.
+```text
+plugin registered plugin_id=kiro-ha plugin_name=Kiro version=<version>
+```
 
-The plugin stores credentials through the CLIProxyAPI authentication mechanism. Do not put passwords, management keys, access tokens, refresh tokens, or client secrets in the configuration or repository.
+### Step 6: Connect your first account
 
-CPA owns credential selection, failover and the 429 backoff ladder; the plugin returns status-aware errors (429/402/403/401), also for an error in the middle of a stream, and forwards an upstream `Retry-After` when Kiro sends one; CPA 8.0.42 and later cool a 429 for exactly that long. The plugin keeps only the protection CPA cannot provide: it paces requests per credential (`min_token_interval`/`max_token_interval`, default 1–2s with jitter), remembers a 402 monthly limit until the next UTC day, and takes a credential Kiro reports as suspended out of rotation for `suspend_cooldown` (default 1h). While a credential is parked it is refused with 402 (monthly limit) or 403 (suspended) rather than 429: CPA before 8.0.42 cannot read the plugin's retry-after, and CPA cools 402 and 403 for 30 minutes on every version, so they make it fail over instead of retrying the credential within seconds. These settings, like `login_base_url`, live under `plugins.configs.kiro-ha`; a credential with `disable_cooling: true` opts out of all of them.
+Open the Management Center, choose `Kiro Usage` from the plugin menu, and click `Add account`. You can also open the OAuth page, click `Start Kiro Login`, and click `Open Link`.
 
-## Model capabilities
+If you use EasyCLIProxyAPI, enter the management key from EasyCLIProxyAPI settings when prompted on the sign-in page, and check Kiro quota on the `Kiro Usage` page.
 
-For Anthropic Messages, the top-level `system` text is prepended to the first user turn. Inline `system` messages stay at their original position as user text and merge with adjacent user turns. A request ending in a nonempty inline `system` message sends that text in Kiro's current user message, merged with the preceding turn if it is also a user message. Earlier history stays unchanged.
+### Upgrade and rollback
 
-For OpenAI Chat Completions, leading `system` and `developer` messages are prepended to the first user turn. Later `system` and `developer` messages stay at their original position as user text and merge with adjacent user turns.
+To upgrade, stop CLIProxyAPI, replace `kiro-ha.<ext>` with the new build, and start CLIProxyAPI again. To roll back, restore the backed-up binary under the same name and restart CLIProxyAPI.
 
-A history whose oldest turn is the assistant's, as clients that trim a long conversation send, is accepted in every format. Kiro rejects such a history, so the plugin opens it with a user turn holding the instructions, or a single `.` when the request has none.
+## Installation Guide for AI Agents
 
-Image content is validated in every OpenAI Chat message. An unsupported remote image URL or malformed image data URL in a later turn now returns HTTP 400. Previously, validation stopped at the first user message and the translator could silently drop a later image.
+This section gives coding and operations agents a deterministic installation procedure.
 
-Reasoning controls are advertised when the authenticated account's Kiro model schema declares an `effort` enum or `thinking.type` toggle. Claude models use `additionalModelRequestFields.output_config.effort` and `thinking.type: "disabled"` when disabling thinking; GPT models use `additionalModelRequestFields.reasoning.effort`. The plugin forwards the selected level for OpenAI Responses, Chat Completions, and Anthropic Messages, including mid-conversation effort directives, numeric thinking budgets, and model suffixes. Model context limits are published through both `InputTokenLimit`/`OutputTokenLimit` and `ContextLength`/`MaxCompletionTokens` so clients observe full 1M context windows, and trailing `[1m]` suffixes are stripped before calling Kiro.
+### Prompt for Humans to Give an Agent
 
-The Management API route `GET /v0/management/plugins/kiro/capabilities` (management key required) exposes only the intersection of non-secret model capability metadata discovered for the connected accounts. Local catalog synchronizers can use it instead of maintaining guessed model lists. It contains no account identifiers, profile ARNs, tokens, or quota data.
+Copy and send the following prompt to your AI agent:
+
+```text
+Read https://github.com/Cicalaqvq/kiro-cpa-plugin/blob/main/README.md and follow the "Installation Guide for AI Agents" section to install and enable the kiro-ha plugin in my CLIProxyAPI instance, then verify the startup log.
+```
+
+### Machine-Readable Installation Facts
+
+| Field | Value |
+| --- | --- |
+| Repository | `https://github.com/Cicalaqvq/kiro-cpa-plugin` |
+| Latest Release API | `https://api.github.com/repos/Cicalaqvq/kiro-cpa-plugin/releases/latest` |
+| Plugin ID and Config Key | `kiro-ha` |
+| Provider ID | `kiro` |
+| Minimum CPA Version | `7.2.151`, recommended `8.0.42+` |
+| Prebuilt Manual Archives | `kiro-ha-windows-amd64.zip`, `kiro-ha-linux-amd64.tar.gz`, `kiro-ha-linux-arm64.tar.gz` |
+| Prebuilt Store Archives | `kiro-ha_<version>_<os>_<arch>.zip` with `checksums.txt` |
+| Source-Build Targets | `darwin/amd64`, `darwin/arm64` using Go 1.26 and `CGO_ENABLED=1` |
+| Target Binary Path | `<plugins.dir>/<os>/<arch>/kiro-ha.<ext>` |
+| Log Verification Marker | `plugin registered plugin_id=kiro-ha plugin_name=Kiro version=` |
+| Unauthenticated Probe | `GET /v0/resource/plugins/kiro-ha/usage` returns HTTP `200` |
+
+### Deterministic Execution Steps
+
+1. **Inspect the host environment**: Detect OS and architecture, locate the CLIProxyAPI binary or service, working directory, `config.yaml`, and configured `plugins.dir` which defaults to `plugins` relative to the CPA working directory. Confirm the CPA version is at least `7.2.151`.
+2. **Check for provider conflicts**: Scan `<plugins.dir>` recursively for conflicting binaries such as `kiro.so`, `kiro.dll`, or `kiro.dylib`. Inform the user and move any conflicting binary to a backup directory outside `<plugins.dir>`.
+3. **Back up before mutation**: Copy `config.yaml` to a timestamped backup file and back up any existing `kiro-ha.*` binary outside `<plugins.dir>`.
+4. **Fetch and verify the binary**:
+   - On `windows/amd64`, `linux/amd64`, and `linux/arm64`: query `https://api.github.com/repos/Cicalaqvq/kiro-cpa-plugin/releases/latest` or the requested `v*` tag, download the matching archive and `.sha256` file, verify the archive SHA-256 hash, extract `kiro-ha.<ext>`, and verify the inner `kiro-ha.<ext>.sha256` hash.
+   - On `darwin/amd64` and `darwin/arm64`: clone `https://github.com/Cicalaqvq/kiro-cpa-plugin`, verify Go 1.26 and a C compiler are available, and run the build command in [Build from Source](#build-from-source) with `-o package/kiro-ha.dylib`.
+5. **Stop CPA and deploy**: Stop the CLIProxyAPI process or service, copy `kiro-ha.<ext>` to `<plugins.dir>/<os>/<arch>/kiro-ha.<ext>`, and ensure standard read and execute permissions on Unix hosts.
+6. **Patch `config.yaml` idempotently**: Merge `plugins.enabled: true`, `plugins.dir`, and `plugins.configs.kiro-ha` with `enabled: true` and `priority: 1` if unset. Preserve all unrelated keys and existing credentials. If CPA is exposed remotely or behind a reverse proxy, ask the user whether to set `login_base_url`.
+7. **Start CPA and verify**: Start CLIProxyAPI, inspect logs for `plugin registered plugin_id=kiro-ha plugin_name=Kiro version=`, and verify `GET /v0/resource/plugins/kiro-ha/usage` returns HTTP `200`.
+8. **Hand off sign-in to the human**: Provide the Management Center `Kiro Usage` entry point or `/v0/resource/plugins/kiro-ha/login` URL so the user can authenticate interactively.
+
+### Hard Guardrails for Agents
+
+- Do not rename the binary away from `kiro-ha.<ext>`. CPA derives `plugin_id` from the filename and serves plugin resources under `/v0/resource/plugins/kiro-ha/...`.
+- Do not leave both `kiro.*` and `kiro-ha.*` inside `<plugins.dir>`.
+- Do not overwrite `config.yaml` wholesale. Always back up first and merge only the `plugins` subtree.
+- Do not replace the binary without stopping and restarting CLIProxyAPI.
+- Never request or write passwords, management keys, API keys, access tokens, refresh tokens, or client secrets into `config.yaml` or any Git repository.
+
+## Configuration Reference
+
+All plugin-specific keys live under `plugins.configs.kiro-ha`:
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | Enables or disables the `kiro-ha` plugin. |
+| `priority` | int | `0` | Scheduling priority for plugin registration. |
+| `login_base_url` | string | empty | Scheme and host for sign-in links such as `https://cpa.example.com`, or `relative`. Empty uses the origin of CPA's callback URL. |
+| `min_token_interval` | duration | `1s` | Minimum delay between requests on one credential. |
+| `max_token_interval` | duration | `2s` | Maximum jittered delay between requests on one credential. |
+| `suspend_cooldown` | duration | `1h` | Duration a credential stays out of rotation after Kiro reports it suspended. |
+
+A credential file with `disable_cooling: true` opts that account out of plugin-side pacing and cooldowns.
+
+## Sign in, Clients, Proxy, and Rate Limiting
+
+### Sign in
+
+Every sign-in method is stored as a standard CPA Authentication File. API keys are deliberately not stored in `config.yaml`.
+
+There are two ways to sign in. The quickest is `Add account` on the [Kiro Usage](#kiro-usage) page, which completes sign-in without leaving the page. The other is the OAuth page of the Management Center: click `Start Kiro Login`, then `Open Link`. The link opens `/v0/resource/plugins/kiro-ha/login` in a new tab. Choose a method there and the Kiro card on the OAuth page completes on its own. Nothing needs to be pasted into the card's Callback URL field.
+
+The sign-in page submits to the authenticated `POST /v0/management/plugins/kiro/connect` route, so API keys, refresh tokens, and imported JSON only travel through CPA's Management API. The page is a static shell that reads the management key saved by the Management Center when "Remember password" is enabled, or prompts for it and holds it in memory only. The sign-in state issued by `StartLogin` travels in the URL fragment, which the browser never sends to the server.
+
+Builder ID and IAM Identity Center use Kiro CLI's remote device flow, so they also work in containers and on headless hosts. The sign-in page shows only the real AWS verification URL and device code. The plugin identifies itself as the pinned Kiro CLI version and reports the real operating system and architecture without fabricating a machine identifier or reading Windows `MachineGuid`.
+
+### Clients
+
+By default, the sign-in link uses the scheme and host from CPA's callback URL such as `http://127.0.0.1:8317`, so both the local Management Center and EasyCLIProxyAPI receive a valid absolute URL without extra configuration.
+
+| Client | Setup |
+| --- | --- |
+| Local Management Center | None. |
+| EasyCLIProxyAPI on the same host | None; enter the management key on the sign-in page if prompted. |
+| Remote CPA | Set `login_base_url` to the external origin such as `https://cpa.example.com`, or set `login_base_url: relative`. |
+
+Provide only the scheme and host, or `relative`. Any value with a path, query, fragment, or username is ignored with a warning in the CPA log and falls back to the callback URL origin. CPA applies changes to `login_base_url` when reloading configuration without a restart. To clear an explicit override, remove the key and restart CPA.
+
+Because the sign-in page opens outside EasyCLIProxyAPI, it asks for the management key shown under management key settings in EasyCLIProxyAPI. EasyCLIProxyAPI's built-in quota view covers only its built-in providers; open the [Kiro Usage](#kiro-usage) page for Kiro quota.
+
+### Proxy and Rate Limiting
+
+Every request made by the plugin selects a proxy in CPA's own order: `proxy_url` in the credential file, then global `proxy-url` in `config.yaml`, then `HTTPS_PROXY` and `HTTP_PROXY` from the CPA process environment. This covers generation, quota reads, model discovery, profile discovery, token refresh, and sign-in. The global setting is applied when each request is built and is never written into a credential file, so updating or removing it takes effect once CPA reloads configuration and next refreshes or reloads a credential.
+
+CPA owns credential selection, failover, and the `429` backoff ladder. The plugin returns status-aware errors including `429`, `402`, `403`, and `401`, even mid-stream, and forwards an upstream `Retry-After` header when Kiro sends one. CPA `8.0.42` and later cool a `429` for that exact duration.
+
+The plugin keeps only the account protection CPA cannot provide: per-credential request pacing controlled by `min_token_interval` and `max_token_interval`, remembering a `402` monthly limit until the next UTC day, and parking a suspended credential for `suspend_cooldown`. While parked, the credential is rejected with `402` for monthly limit or `403` for suspension rather than `429`, because CPA cools `402` and `403` for 30 minutes across all versions and fails over immediately.
+
+## Model Capabilities
+
+For Anthropic Messages, top-level `system` text is prepended to the first user turn. Inline `system` messages stay in place as user text and merge with adjacent user turns. A request ending in a nonempty inline `system` message sends that text in Kiro's current user message, merged with the preceding turn if it is also a user message. Earlier history remains unchanged.
+
+For OpenAI Chat Completions, leading `system` and `developer` messages are prepended to the first user turn. Later `system` and `developer` messages stay in place as user text and merge with adjacent user turns.
+
+A history whose oldest turn is an assistant message is accepted in every format. Because Kiro rejects assistant-first histories, the plugin opens it with a user turn holding the instructions, or a single `.` when there are none.
+
+Image content is validated in every OpenAI Chat message. An unsupported remote image URL or malformed image data URL in any turn returns HTTP `400`.
+
+Reasoning controls are advertised when the authenticated account's live Kiro model schema declares an `effort` enum or `thinking.type` toggle. Claude models use `additionalModelRequestFields.output_config.effort` and `thinking.type: "disabled"` when disabling thinking. GPT models use `additionalModelRequestFields.reasoning.effort`. The plugin forwards the selected level for OpenAI Responses, Chat Completions, and Anthropic Messages, including mid-conversation effort directives, numeric thinking budgets, and model suffixes. Model context limits are published through `InputTokenLimit`, `OutputTokenLimit`, `ContextLength`, and `MaxCompletionTokens` so clients observe full 1M context windows, and trailing `[1m]` suffixes are stripped before calling Kiro.
+
+The Management API route `GET /v0/management/plugins/kiro/capabilities` requires the management key and returns only the intersection of non-secret model capability metadata discovered across connected accounts. It contains no account identifiers, profile ARNs, tokens, or quota data.
 
 ## Kiro Usage
 
-Open `Kiro Usage` from the plugin menu in the Management Center. The page shows one row group per connected Kiro account with the plan, credit pools, balance, renewal date, and overage information returned by Kiro, plus fleet totals. Accounts can be filtered by state, searched by file, note, email or plan, and sorted by share used, remaining credit or reset date. An account CPA is cooling down after a 429 is still read and shown as cooling down with CPA's reason; signing in again does not end a cooldown, so it is not offered there.
+Open `Kiro Usage` from the plugin menu in the Management Center. The page displays one row group per connected Kiro account with plan, credit pools, balance, renewal date, overage details, and fleet totals. Accounts can be filtered by state, searched by file, note, email, or plan, and sorted by share used, remaining credit, or reset date. An account in CPA `429` cooldown is still displayed with CPA's cooldown reason.
 
-`Add account`, and `Sign in again` on an account Kiro rejected, open the sign-in form in a dialog on the page. The dialog opens a sign-in session through CPA (`GET /v8/management/oauth/auth-url?provider=kiro`), submits the method to the plugin's `connect` route, and polls `GET /v8/management/oauth/status` until CPA has saved the credential, then reloads the list. Closing the dialog cancels the session. These are the routes the Management Center's own OAuth card uses, so the account is stored exactly as it would be from there.
+`Add account`, and `Sign in again` on an account rejected by Kiro, open the sign-in dialog directly on the page. The dialog starts a session through `GET /v8/management/oauth/auth-url?provider=kiro`, submits the method to the plugin's `connect` route, polls `GET /v8/management/oauth/status` until CPA saves the credential, and reloads the list. Closing the dialog cancels the session.
 
-CLIProxyAPI serves plugin resource routes without the management key, so the page is split accordingly:
+CLIProxyAPI serves plugin resource routes without the management key, so the page is split into static and authenticated routes:
 
 | Route | Auth | Purpose |
 | --- | --- | --- |
-| `GET /v0/resource/plugins/kiro-ha/usage` | none | Static shell: layout and one script, identical bytes on every request, no account data. |
-| `GET /v0/management/plugins/kiro/usage/view?lang=&refresh=` | management key | The account table as an HTML fragment. `refresh` names one credential file or `all`. |
-| `POST /v0/management/plugins/kiro/connect` | management key | The Add account dialog's sign-in, shared with the sign-in page. |
+| `GET /v0/resource/plugins/kiro-ha/usage` | none | Static shell containing layout and one script, with no account data. |
+| `GET /v0/management/plugins/kiro/usage/view?lang=&refresh=` | management key | Account table HTML fragment. `refresh` accepts one credential filename or `all`. |
+| `POST /v0/management/plugins/kiro/connect` | management key | Sign-in endpoint shared by the `Add account` dialog and the sign-in page. |
 
-The Usage and sign-in pages are available in English, Vietnamese and Simplified Chinese, following the Management Center's language. Both are drawn in the Management Center's style and its light, white and dark themes; the sign-in page and the Add account dialog are its OAuth dialog.
+The Usage and sign-in pages support English, Vietnamese, and Simplified Chinese following the Management Center language, and match its light, white, and dark themes.
 
-The shell reads the key the Management Center keeps when it signs in with “Remember password” ticked; otherwise it asks for the key and holds it in memory only. Its Content-Security-Policy admits only its own script by hash and allows network requests to the same origin only, so the injected fragment cannot run code. Results remain in memory for 60 seconds, and a manual reload is limited to one upstream call per account every 10 seconds.
+The shell reads the key stored by the Management Center when "Remember password" is ticked, or prompts for it and holds it in memory only. Its Content-Security-Policy allows only its own script by hash and same-origin network requests, preventing injected fragments from running scripts. Results stay in memory for 60 seconds, and manual reload is rate-limited to one upstream call per account every 10 seconds.
 
-Apart from adding an account, the page is read-only: it never writes quota data or credential settings. To disable or enable a credential, use the Auth Files page of the Management Center. If Kiro changes or rejects its private usage endpoint, the affected account displays an error instead of an estimated value.
+Apart from adding an account, the page is read-only and never modifies quota or credential settings. Use the Auth Files page in the Management Center to enable or disable a credential. If Kiro changes or rejects its usage endpoint, the affected account shows an error instead of an estimated value.
 
-## Architecture
+## Build from Source
 
-This is a standalone Go module built against the public CLIProxyAPI v7 plugin SDK. The repository contains only the Kiro provider: IAM Identity Center authentication, model discovery, request and response translation, execution, and the usage and sign-in pages. It does not embed the CLIProxyAPI server or unrelated providers.
+Clone the repository and build the shared library with Go 1.26 and a C compiler:
 
-The plugin is distributed under the [MIT License](LICENSE).
+```bash
+git clone https://github.com/Cicalaqvq/kiro-cpa-plugin.git
+cd kiro-cpa-plugin
+go test ./...
+go vet ./...
+CGO_ENABLED=1 go build -trimpath -buildmode=c-shared \
+  -ldflags "-X github.com/nguyenha935/kiro-cpa-plugin/internal/auth/kiro.clientVersion=3.14.0 -X main.pluginVersion=<version>" \
+  -o package/kiro-ha.so ./cmd/kiro-plugin
+sha256sum package/kiro-ha.so > package/kiro-ha.so.sha256
+```
+
+Use `-o package/kiro-ha.dll` on Windows and `-o package/kiro-ha.dylib` on macOS. Keep the `-ldflags` symbol path as `github.com/nguyenha935/kiro-cpa-plugin/internal/auth/kiro.clientVersion=3.14.0` to match `go.mod`. `clientVersion` sets the Kiro CLI version the plugin identifies as, and `pluginVersion` sets the version reported to CPA, defaulting to `dev` when omitted.
+
+The GitHub Actions workflow in `.github/workflows/kiro-plugin.yml` tests on Windows and Linux, and on every `v*` tag publishes manual archives, plugin-store `kiro-ha_<version>_<os>_<arch>.zip` packages, `.sha256` files, and a combined `checksums.txt` for Windows amd64, Linux amd64, and Linux arm64.
+
+The library is named `kiro-ha` because CLIProxyAPI derives the plugin ID from the filename and the official plugin store already publishes a plugin with ID `kiro`. A distinct plugin ID prevents a store install of that plugin from overwriting this binary, while keeping the provider ID `kiro` so existing credential files, `oauth-model-alias`, and `oauth-excluded-models` entries remain unchanged.
+
+## Architecture and License
+
+This repository is a standalone Go module built against the public CLIProxyAPI v7 plugin SDK. It contains only the Kiro provider: IAM Identity Center authentication, model discovery, request and response translation, execution, and the usage and sign-in pages. It does not embed the CLIProxyAPI server or unrelated providers.
+
+Distributed under the [MIT License](LICENSE).
