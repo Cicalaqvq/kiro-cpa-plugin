@@ -1,10 +1,13 @@
 package executor
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	kirocommon "github.com/nguyenha935/kiro-cpa-plugin/internal/translator/kiro/common"
@@ -61,7 +64,170 @@ func stripInvalidReasoningHistory(body []byte) ([]byte, bool) {
 }
 
 func isThinkingSignatureInvalid(body []byte) bool {
-	return strings.Contains(strings.ToUpper(string(body)), "THINKING_SIGNATURE_INVALID")
+	upper := strings.ToUpper(string(body))
+	if strings.Contains(upper, "THINKING_SIGNATURE_INVALID") {
+		return true
+	}
+	return strings.Contains(upper, "INVALID") &&
+		strings.Contains(upper, "SIGNATURE") &&
+		strings.Contains(upper, "THINKING")
+}
+
+const maxInvalidReasoningSignatures = 4096
+
+type invalidReasoningSignatureCache struct {
+	mu    sync.Mutex
+	order []string
+	seen  map[string]struct{}
+}
+
+var invalidReasoningSignatures = &invalidReasoningSignatureCache{
+	seen: make(map[string]struct{}),
+}
+
+func reasoningBlockFingerprint(blockType, raw string) string {
+	sum := sha256.Sum256([]byte(blockType + "\x00" + raw))
+	return hex.EncodeToString(sum[:])
+}
+
+func (c *invalidReasoningSignatureCache) addAll(fingerprints []string) {
+	if len(fingerprints) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.seen == nil {
+		c.seen = make(map[string]struct{})
+	}
+	for _, fp := range fingerprints {
+		if _, exists := c.seen[fp]; exists {
+			continue
+		}
+		c.seen[fp] = struct{}{}
+		c.order = append(c.order, fp)
+	}
+	for len(c.order) > maxInvalidReasoningSignatures {
+		oldest := c.order[0]
+		c.order = c.order[1:]
+		delete(c.seen, oldest)
+	}
+}
+
+func (c *invalidReasoningSignatureCache) isEmpty() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.seen) == 0
+}
+
+func (c *invalidReasoningSignatureCache) has(fp string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.seen[fp]
+	return ok
+}
+
+func (c *invalidReasoningSignatureCache) reset() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.order = nil
+	c.seen = make(map[string]struct{})
+}
+
+func resetInvalidReasoningSignatures() {
+	invalidReasoningSignatures.reset()
+}
+
+func recordInvalidReasoningSignatures(body []byte) int {
+	var request map[string]any
+	if json.Unmarshal(body, &request) != nil {
+		return 0
+	}
+	messages, ok := request["messages"].([]any)
+	if !ok {
+		return 0
+	}
+	var fingerprints []string
+	for _, raw := range messages {
+		message, ok := raw.(map[string]any)
+		if !ok || message["role"] != "assistant" {
+			continue
+		}
+		content, ok := message["content"].([]any)
+		if !ok {
+			continue
+		}
+		for _, block := range content {
+			item, _ := block.(map[string]any)
+			typeName, _ := item["type"].(string)
+			switch typeName {
+			case "thinking":
+				if sig, _ := item["signature"].(string); strings.TrimSpace(sig) != "" {
+					fingerprints = append(fingerprints, reasoningBlockFingerprint("thinking", sig))
+				}
+			case "redacted_thinking":
+				if data, _ := item["data"].(string); strings.TrimSpace(data) != "" {
+					fingerprints = append(fingerprints, reasoningBlockFingerprint("redacted_thinking", data))
+				}
+			}
+		}
+	}
+	invalidReasoningSignatures.addAll(fingerprints)
+	return len(fingerprints)
+}
+
+func stripKnownInvalidReasoningHistory(body []byte) ([]byte, int) {
+	if invalidReasoningSignatures.isEmpty() {
+		return body, 0
+	}
+	var request map[string]any
+	if json.Unmarshal(body, &request) != nil {
+		return body, 0
+	}
+	messages, ok := request["messages"].([]any)
+	if !ok {
+		return body, 0
+	}
+	removed := 0
+	for _, raw := range messages {
+		message, ok := raw.(map[string]any)
+		if !ok || message["role"] != "assistant" {
+			continue
+		}
+		content, ok := message["content"].([]any)
+		if !ok {
+			continue
+		}
+		kept := content[:0]
+		for _, block := range content {
+			item, _ := block.(map[string]any)
+			typeName, _ := item["type"].(string)
+			drop := false
+			switch typeName {
+			case "thinking":
+				if sig, _ := item["signature"].(string); strings.TrimSpace(sig) != "" {
+					drop = invalidReasoningSignatures.has(reasoningBlockFingerprint("thinking", sig))
+				}
+			case "redacted_thinking":
+				if data, _ := item["data"].(string); strings.TrimSpace(data) != "" {
+					drop = invalidReasoningSignatures.has(reasoningBlockFingerprint("redacted_thinking", data))
+				}
+			}
+			if drop {
+				removed++
+				continue
+			}
+			kept = append(kept, block)
+		}
+		message["content"] = kept
+	}
+	if removed == 0 {
+		return body, 0
+	}
+	stripped, err := json.Marshal(request)
+	if err != nil {
+		return body, 0
+	}
+	return stripped, removed
 }
 
 const maxKiroToolDescriptionBytes = 10240

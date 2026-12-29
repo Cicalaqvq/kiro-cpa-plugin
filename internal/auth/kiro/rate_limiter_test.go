@@ -220,3 +220,69 @@ func TestExpiredWaiterCancellationKeepsLaterImmediateGrantGap(t *testing.T) {
 		t.Fatalf("cancellation erased the immediate grant's gap: next slot %v, want %v", state.nextSlot, grantedNext)
 	}
 }
+
+func TestRecordRateLimitEscalatesAndResetsOnSuccess(t *testing.T) {
+	limiter := newTestLimiter(20*time.Millisecond, 20*time.Millisecond, time.Hour)
+
+	if got := limiter.RecordRateLimit("cred", nil); got != 40*time.Millisecond {
+		t.Fatalf("first 429 backoff = %v, want 40ms", got)
+	}
+	if got := limiter.RecordRateLimit("cred", nil); got != 80*time.Millisecond {
+		t.Fatalf("second 429 backoff = %v, want 80ms", got)
+	}
+	if got := limiter.RecordRateLimit("cred", nil); got != 160*time.Millisecond {
+		t.Fatalf("third 429 backoff = %v, want 160ms", got)
+	}
+	// Capped at 8x maxTokenInterval even when Retry-After exceeds the cap.
+	longRetry := 10 * time.Second
+	if got := limiter.RecordRateLimit("cred", &longRetry); got != 160*time.Millisecond {
+		t.Fatalf("capped 429 backoff = %v, want 160ms", got)
+	}
+
+	limiter.RecordSuccess("cred")
+	retryAfter := 100 * time.Millisecond
+	if got := limiter.RecordRateLimit("cred", &retryAfter); got != 100*time.Millisecond {
+		t.Fatalf("post-success 429 with Retry-After = %v, want 100ms", got)
+	}
+	limiter.RecordSuccess("cred")
+	if got := limiter.RecordRateLimit("cred", nil); got != 40*time.Millisecond {
+		t.Fatalf("post-success 429 without Retry-After = %v, want 40ms", got)
+	}
+}
+
+func TestWaitForTokenRespectsRateLimitRecordedWhileQueued(t *testing.T) {
+	limiter := newTestLimiter(40*time.Millisecond, 40*time.Millisecond, time.Hour)
+	if err := limiter.WaitForToken(context.Background(), "cred"); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		done <- limiter.WaitForToken(context.Background(), "cred")
+	}()
+	waitForSlotAhead(t, limiter, "cred", 50*time.Millisecond)
+
+	// Trigger a 429 while the waiter is already sleeping on its initial 40ms slot.
+	retryAfter := 140 * time.Millisecond
+	limiter.RecordRateLimit("cred", &retryAfter)
+
+	if err := <-done; err != nil {
+		t.Fatalf("queued wait failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < 120*time.Millisecond {
+		t.Fatalf("queued waiter woke after %v, before the 429 cooldown elapsed", elapsed)
+	}
+
+	// Verify context cancellation still terminates promptly while waiting out a 429 cooldown.
+	longRetry := 300 * time.Millisecond
+	limiter.RecordRateLimit("cred", &longRetry)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	cancelStart := time.Now()
+	if err := limiter.WaitForToken(ctx, "cred"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("WaitForToken during 429 cooldown = %v, want DeadlineExceeded", err)
+	}
+	if elapsed := time.Since(cancelStart); elapsed > 150*time.Millisecond {
+		t.Fatalf("WaitForToken did not cancel promptly during 429 cooldown: %v", elapsed)
+	}
+}

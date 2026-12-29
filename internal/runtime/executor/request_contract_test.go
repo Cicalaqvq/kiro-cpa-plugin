@@ -371,3 +371,40 @@ func TestNormalizeKiroToolsAddsChunkingHintToFileWriteTools(t *testing.T) {
 		t.Fatalf("openai write_file description invalid: len=%d valid=%v", len(oaiDesc), utf8.ValidString(oaiDesc))
 	}
 }
+
+func TestIsThinkingSignatureInvalidMatchesReasonAndMessage(t *testing.T) {
+	cases := []string{
+		`{"reason":"THINKING_SIGNATURE_INVALID","message":"bad request"}`,
+		`{"message":"messages.241.content.0: Invalid ` + "`signature`" + ` in ` + "`thinking`" + ` block"}`,
+	}
+	for _, body := range cases {
+		if !isThinkingSignatureInvalid([]byte(body)) {
+			t.Fatalf("expected invalid thinking signature match for %s", body)
+		}
+	}
+	if isThinkingSignatureInvalid([]byte(`{"message":"Improperly formed request"}`)) {
+		t.Fatal("unrelated 400 matched isThinkingSignatureInvalid")
+	}
+}
+
+func TestStripKnownInvalidReasoningHistoryPreservesFreshValidThinking(t *testing.T) {
+	resetInvalidReasoningSignatures()
+	t.Cleanup(resetInvalidReasoningSignatures)
+
+	rejectedTurn := []byte(`{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"thinking","thinking":"stale","signature":"sig-bad-1"},{"type":"redacted_thinking","data":"redacted-bad-1"},{"type":"text","text":"answer"}]},{"role":"user","content":"next"}]}`)
+	if n := recordInvalidReasoningSignatures(rejectedTurn); n != 2 {
+		t.Fatalf("recorded %d signatures, want 2", n)
+	}
+
+	nextTurn := []byte(`{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"thinking","thinking":"stale","signature":"sig-bad-1"},{"type":"redacted_thinking","data":"redacted-bad-1"},{"type":"text","text":"answer"}]},{"role":"user","content":"next"},{"role":"assistant","content":[{"type":"thinking","thinking":"fresh","signature":"sig-good-2"},{"type":"text","text":"answer 2"}]},{"role":"user","content":"continue"}]}`)
+	stripped, removed := stripKnownInvalidReasoningHistory(nextTurn)
+	if removed != 2 {
+		t.Fatalf("removed %d blocks, want 2", removed)
+	}
+	if strings.Contains(string(stripped), "sig-bad-1") || strings.Contains(string(stripped), "redacted-bad-1") {
+		t.Fatalf("known invalid reasoning blocks remained: %s", stripped)
+	}
+	if !strings.Contains(string(stripped), "sig-good-2") {
+		t.Fatalf("fresh valid thinking block was stripped: %s", stripped)
+	}
+}

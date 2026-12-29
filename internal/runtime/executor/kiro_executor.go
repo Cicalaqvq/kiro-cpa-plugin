@@ -794,6 +794,20 @@ func markSuspended(auth *cliproxyauth.Auth, tokenKey string) {
 	log.Errorf("kiro: account suspended, token %s taken out of rotation", tokenKey)
 }
 
+func recordRateLimit(auth *cliproxyauth.Auth, tokenKey string, retryAfter *time.Duration) time.Duration {
+	if isCoolingDisabled(auth) {
+		return 0
+	}
+	return kiroauth.GetGlobalRateLimiter().RecordRateLimit(tokenKey, retryAfter)
+}
+
+func recordRequestSuccess(auth *cliproxyauth.Auth, tokenKey string) {
+	if isCoolingDisabled(auth) {
+		return
+	}
+	kiroauth.GetGlobalRateLimiter().RecordSuccess(tokenKey)
+}
+
 // isSuspendedBody reports whether a 403 body carries Kiro's suspension marker.
 func isSuspendedBody(body string) bool {
 	return strings.Contains(body, "SUSPENDED")
@@ -902,6 +916,10 @@ func (e *KiroExecutor) executeWithRetry(ctx context.Context, auth *cliproxyauth.
 		return resp, err
 	}
 	url := endpoint.URL
+	if stripped, removed := stripKnownInvalidReasoningHistory(body); removed > 0 {
+		body = stripped
+		log.Infof("kiro: stripped %d previously rejected thinking block(s) before upstream request", removed)
+	}
 	kiroPayload, _ := buildKiroPayloadForFormat(body, kiroModelID, profileArn, endpoint.Origin, from, opts.Metadata)
 	requestedModel := payloadRequestedModel(opts, req.Model)
 	effortLabel := logEffortLabel(opts.Metadata)
@@ -1000,8 +1018,10 @@ func (e *KiroExecutor) executeWithRetry(ctx context.Context, auth *cliproxyauth.
 			_ = httpResp.Body.Close()
 			appendAPIResponseChunk(ctx, e.cfg, respBody)
 			summary := summarizeErrorBody(httpResp.Header.Get("Content-Type"), respBody)
-			log.Warnf("kiro: %s returned 429 for token %s, body: %s", endpoint.Name, tokenKey, summary)
-			return resp, statusErr{code: httpResp.StatusCode, msg: summary, retryAfter: retryAfterHeader(httpResp.Header)}
+			retryAfter := retryAfterHeader(httpResp.Header)
+			backoff := recordRateLimit(auth, tokenKey, retryAfter)
+			log.Warnf("kiro: %s returned 429 for token %s (pacing backoff=%v), body: %s", endpoint.Name, tokenKey, backoff, summary)
+			return resp, statusErr{code: httpResp.StatusCode, msg: summary, retryAfter: retryAfter}
 		}
 
 		if httpResp.StatusCode >= 500 && httpResp.StatusCode < 600 {
@@ -1025,8 +1045,11 @@ func (e *KiroExecutor) executeWithRetry(ctx context.Context, auth *cliproxyauth.
 			respBody := readUpstreamErrorBody(httpResp.Body)
 			_ = httpResp.Body.Close()
 			appendAPIResponseChunk(ctx, e.cfg, respBody)
+			log.Warnf("kiro: received 400 error (attempt %d/%d), body: %s", attempt+1, maxRetries+1, summarizeErrorBody(httpResp.Header.Get("Content-Type"), respBody))
 			if attempt == 0 && isThinkingSignatureInvalid(respBody) {
+				recorded := recordInvalidReasoningSignatures(body)
 				if stripped, ok := stripInvalidReasoningHistory(body); ok {
+					log.Warnf("kiro: stripped invalid thinking history (recorded %d signature(s)) and retrying", recorded)
 					body = stripped
 					kiroPayload, _ = buildKiroPayloadForFormat(body, kiroModelID, profileArn, endpoint.Origin, from, opts.Metadata)
 					continue
@@ -1102,6 +1125,7 @@ func (e *KiroExecutor) executeWithRetry(ctx context.Context, auth *cliproxyauth.
 			}
 		}()
 
+		recordRequestSuccess(auth, tokenKey)
 		log.Infof("kiro: upstream connected (stream=false credential=%s model=%s status=%d ttfb=%s)",
 			credLabel, requestedModel, httpResp.StatusCode, time.Since(requestStarted).Round(time.Millisecond))
 
@@ -1185,6 +1209,10 @@ func (e *KiroExecutor) executeStreamWithRetry(ctx context.Context, auth *cliprox
 		return nil, err
 	}
 	url := endpoint.URL
+	if stripped, removed := stripKnownInvalidReasoningHistory(body); removed > 0 {
+		body = stripped
+		log.Infof("kiro: stripped %d previously rejected thinking block(s) before upstream request", removed)
+	}
 	kiroPayload, _ := buildKiroPayloadForFormat(body, kiroModelID, profileArn, endpoint.Origin, from, opts.Metadata)
 	requestedModel := payloadRequestedModel(opts, req.Model)
 	effortLabel := logEffortLabel(opts.Metadata)
@@ -1268,8 +1296,10 @@ func (e *KiroExecutor) executeStreamWithRetry(ctx context.Context, auth *cliprox
 			_ = httpResp.Body.Close()
 			appendAPIResponseChunk(ctx, e.cfg, respBody)
 			summary := summarizeErrorBody(httpResp.Header.Get("Content-Type"), respBody)
-			log.Warnf("kiro: stream %s returned 429 for token %s, body: %s", endpoint.Name, tokenKey, summary)
-			return nil, statusErr{code: httpResp.StatusCode, msg: summary, retryAfter: retryAfterHeader(httpResp.Header)}
+			retryAfter := retryAfterHeader(httpResp.Header)
+			backoff := recordRateLimit(auth, tokenKey, retryAfter)
+			log.Warnf("kiro: stream %s returned 429 for token %s (pacing backoff=%v), body: %s", endpoint.Name, tokenKey, backoff, summary)
+			return nil, statusErr{code: httpResp.StatusCode, msg: summary, retryAfter: retryAfter}
 		}
 
 		if httpResp.StatusCode >= 500 && httpResp.StatusCode < 600 {
@@ -1298,7 +1328,9 @@ func (e *KiroExecutor) executeStreamWithRetry(ctx context.Context, auth *cliprox
 			log.Warnf("kiro: received 400 error (attempt %d/%d), body: %s", attempt+1, maxRetries+1, summarizeErrorBody(httpResp.Header.Get("Content-Type"), respBody))
 
 			if attempt == 0 && isThinkingSignatureInvalid(respBody) {
+				recorded := recordInvalidReasoningSignatures(body)
 				if stripped, ok := stripInvalidReasoningHistory(body); ok {
+					log.Warnf("kiro: stripped invalid thinking history (recorded %d signature(s)) and retrying", recorded)
 					body = stripped
 					kiroPayload, _ = buildKiroPayloadForFormat(body, kiroModelID, profileArn, endpoint.Origin, from, opts.Metadata)
 					continue
@@ -1366,6 +1398,7 @@ func (e *KiroExecutor) executeStreamWithRetry(ctx context.Context, auth *cliprox
 			return nil, statusErr{code: httpResp.StatusCode, msg: summary}
 		}
 
+		recordRequestSuccess(auth, tokenKey)
 		log.Infof("kiro: upstream stream connected (credential=%s model=%s status=%d ttfb=%s)",
 			credLabel, requestedModel, httpResp.StatusCode, time.Since(requestStarted).Round(time.Millisecond))
 

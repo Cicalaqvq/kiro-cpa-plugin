@@ -12,6 +12,9 @@ const (
 	DefaultMaxTokenInterval = 2 * time.Second
 	DefaultJitterPercent    = 0.3
 	DefaultSuspendCooldown  = 1 * time.Hour
+
+	maxRateLimitStreak     = 3
+	maxRateLimitMultiplier = 1 << maxRateLimitStreak
 )
 
 // Reasons a credential is taken out of rotation. The executor maps them to the
@@ -37,6 +40,9 @@ type RateLimiter struct {
 
 type tokenState struct {
 	nextSlot          time.Time
+	cooldownUntil     time.Time
+	rateLimitStreak   int
+	lastRateLimit     time.Time
 	unavailableUntil  time.Time
 	unavailableReason string
 	// pending holds the reservations of waiters still sleeping, in slot order.
@@ -116,43 +122,46 @@ func (rl *RateLimiter) calculateInterval() time.Duration {
 // credential queue behind each other instead of waking together. A waiter
 // whose ctx ends gives its slot back once no live waiter is queued behind it,
 // so abandoned requests do not push the credential's next slot into the future.
+// If a 429 cooldown is recorded while a waiter is queued, the waiter re-queues
+// behind the cooldown window rather than firing into an active throttle.
 func (rl *RateLimiter) WaitForToken(ctx context.Context, tokenKey string) error {
-	rl.mu.Lock()
-	state := rl.state(tokenKey)
-	slot := state.nextSlot
-	if now := time.Now(); slot.Before(now) {
-		slot = now
-	}
-	state.nextSlot = slot.Add(rl.calculateInterval())
-	wait := time.Until(slot)
-	if wait <= 0 {
+	for {
+		rl.mu.Lock()
+		state := rl.state(tokenKey)
+		now := time.Now()
+		slot := state.nextSlot
+		if slot.Before(now) {
+			slot = now
+		}
+		if slot.Before(state.cooldownUntil) {
+			slot = state.cooldownUntil
+		}
+		state.nextSlot = slot.Add(rl.calculateInterval())
+		wait := time.Until(slot)
+		if wait <= 0 {
+			rl.mu.Unlock()
+			return ctx.Err()
+		}
+		reserved := &reservation{slot: slot, after: state.nextSlot}
+		state.pending = append(state.pending, reserved)
 		rl.mu.Unlock()
-		return ctx.Err()
-	}
-	reserved := &reservation{slot: slot, after: state.nextSlot}
-	state.pending = append(state.pending, reserved)
-	rl.mu.Unlock()
 
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		rl.finish(state, reserved, false)
-		return nil
-	case <-ctx.Done():
-		rl.finish(state, reserved, true)
-		return ctx.Err()
+		timer := time.NewTimer(wait)
+		select {
+		case <-timer.C:
+			timer.Stop()
+			if !rl.finishAndCheckCooldown(state, reserved) {
+				return nil
+			}
+		case <-ctx.Done():
+			timer.Stop()
+			rl.finish(state, reserved, true)
+			return ctx.Err()
+		}
 	}
 }
 
-// finish drops a waiter's reservation. A served one also drops every
-// reservation ahead of it, whose slots can no longer be given back. A
-// cancelled one is only marked; the trailing run of cancelled reservations is
-// then rolled back, which keeps every live waiter's slot and the gap after the
-// last of them.
-func (rl *RateLimiter) finish(state *tokenState, reserved *reservation, cancelled bool) {
-	rl.mu.Lock()
-	defer rl.mu.Unlock()
+func (rl *RateLimiter) finishLocked(state *tokenState, reserved *reservation, cancelled bool) {
 	if cancelled {
 		reserved.cancelled = true
 	} else {
@@ -170,6 +179,83 @@ func (rl *RateLimiter) finish(state *tokenState, reserved *reservation, cancelle
 			state.nextSlot = state.pending[n-1].slot
 		}
 		state.pending = state.pending[:n-1]
+	}
+}
+
+func (rl *RateLimiter) finishAndCheckCooldown(state *tokenState, reserved *reservation) bool {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	rl.finishLocked(state, reserved, false)
+	return state.cooldownUntil.After(time.Now())
+}
+
+// finish drops a waiter's reservation. A served one also drops every
+// reservation ahead of it, whose slots can no longer be given back. A
+// cancelled one is only marked; the trailing run of cancelled reservations is
+// then rolled back, which keeps every live waiter's slot and the gap after the
+// last of them.
+func (rl *RateLimiter) finish(state *tokenState, reserved *reservation, cancelled bool) {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	rl.finishLocked(state, reserved, cancelled)
+}
+
+// RecordRateLimit pushes the credential's next pacing slot back after an
+// upstream 429 without taking the credential out of CPA rotation. Consecutive
+// 429s escalate exponentially up to 8x maxTokenInterval and reset on the next
+// successful upstream response.
+func (rl *RateLimiter) RecordRateLimit(tokenKey string, retryAfter *time.Duration) time.Duration {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	state := rl.state(tokenKey)
+	now := time.Now()
+	base := rl.maxTokenInterval
+	if base <= 0 {
+		base = rl.minTokenInterval
+	}
+	if base <= 0 {
+		base = DefaultMaxTokenInterval
+	}
+	maxBackoff := base * maxRateLimitMultiplier
+	if !state.lastRateLimit.IsZero() && now.Sub(state.lastRateLimit) > maxBackoff*2 {
+		state.rateLimitStreak = 0
+	}
+	if state.rateLimitStreak < maxRateLimitStreak {
+		state.rateLimitStreak++
+	}
+	state.lastRateLimit = now
+
+	delay := base << state.rateLimitStreak
+	if retryAfter != nil && *retryAfter > delay {
+		delay = *retryAfter
+	}
+	if delay > maxBackoff {
+		delay = maxBackoff
+	}
+	if rl.jitterPercent > 0 {
+		jitter := time.Duration(float64(delay) * rl.jitterPercent * 0.5 * rl.rng.Float64())
+		delay += jitter
+		if delay > maxBackoff {
+			delay = maxBackoff
+		}
+	}
+	target := now.Add(delay)
+	if state.cooldownUntil.Before(target) {
+		state.cooldownUntil = target
+	}
+	if state.nextSlot.Before(target) {
+		state.nextSlot = target
+	}
+	return delay
+}
+
+// RecordSuccess clears the credential's consecutive 429 backoff streak.
+func (rl *RateLimiter) RecordSuccess(tokenKey string) {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	if state, ok := rl.states[tokenKey]; ok {
+		state.rateLimitStreak = 0
+		state.lastRateLimit = time.Time{}
 	}
 }
 

@@ -572,3 +572,102 @@ func TestNonStreamClientHasNoTimeout(t *testing.T) {
 		t.Fatalf("non-stream client timeouts = %v, want [0]", timeouts)
 	}
 }
+
+func TestThinkingSignatureInvalidIsStrippedProactivelyOnNextTurn(t *testing.T) {
+	resetInvalidReasoningSignatures()
+	t.Cleanup(resetInvalidReasoningSignatures)
+
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
+			resetInvalidReasoningSignatures()
+			var payloads []string
+			stubUpstream(t, func(req *http.Request) (*http.Response, error) {
+				raw, _ := io.ReadAll(req.Body)
+				payloads = append(payloads, string(raw))
+				if strings.Contains(string(raw), "bad-sig-1") {
+					return upstreamStatus(http.StatusBadRequest, nil, `{"message":"messages.23.content.0: Invalid `+"`signature`"+` in `+"`thinking`"+` block"}`), nil
+				}
+				return upstreamStatus(http.StatusOK, nil, ""), nil
+			})
+
+			execute := func(body []byte) error {
+				req := cliproxyexecutor.Request{Model: "claude-sonnet-5.6", Payload: body, Format: sdktranslator.FormatClaude}
+				opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, OriginalRequest: body}
+				auth := builderIDAuth(fmt.Sprintf("thinking-sig-%v", stream))
+				if stream {
+					res, err := NewKiroExecutor(nil).ExecuteStream(t.Context(), auth, req, opts)
+					if err != nil {
+						return err
+					}
+					for range res.Chunks {
+					}
+					return nil
+				}
+				_, err := NewKiroExecutor(nil).Execute(t.Context(), auth, req, opts)
+				return err
+			}
+
+			turn1 := []byte(`{"model":"claude-sonnet-5.6","messages":[{"role":"user","content":"start"},{"role":"assistant","content":[{"type":"thinking","thinking":"old thought","signature":"bad-sig-1"},{"type":"text","text":"reply 1"}]},{"role":"user","content":"next"}]}`)
+			if err := execute(turn1); err != nil {
+				t.Fatalf("turn 1 failed: %v", err)
+			}
+			if len(payloads) != 2 {
+				t.Fatalf("turn 1 made %d upstream requests, want 2 (400 then stripped retry)", len(payloads))
+			}
+
+			turn2 := []byte(`{"model":"claude-sonnet-5.6","messages":[{"role":"user","content":"start"},{"role":"assistant","content":[{"type":"thinking","thinking":"old thought","signature":"bad-sig-1"},{"type":"text","text":"reply 1"}]},{"role":"user","content":"next"},{"role":"assistant","content":[{"type":"thinking","thinking":"fresh thought","signature":"good-sig-2"},{"type":"text","text":"reply 2"}]},{"role":"user","content":"continue"}]}`)
+			if err := execute(turn2); err != nil {
+				t.Fatalf("turn 2 failed: %v", err)
+			}
+			if len(payloads) != 3 {
+				t.Fatalf("turn 2 made %d total upstream requests, want 3 (proactive strip avoids second 400)", len(payloads))
+			}
+			if strings.Contains(payloads[2], "bad-sig-1") {
+				t.Fatalf("turn 2 still sent known-invalid signature: %s", payloads[2])
+			}
+			if !strings.Contains(payloads[2], "good-sig-2") {
+				t.Fatalf("turn 2 stripped fresh valid signature: %s", payloads[2])
+			}
+		})
+	}
+}
+
+func TestUpstream429AppliesAdaptivePacingBackoffAndResetsOnSuccess(t *testing.T) {
+	attempts := 0
+	stubUpstream(t, func(*http.Request) (*http.Response, error) {
+		attempts++
+		if attempts == 1 {
+			return upstreamStatus(http.StatusTooManyRequests, nil, `{"message":"Too many requests"}`), nil
+		}
+		return upstreamStatus(http.StatusOK, nil, ""), nil
+	})
+	kiroauth.ConfigureGlobalRateLimiter(kiroauth.RateLimiterConfig{
+		MinTokenInterval: 30 * time.Millisecond,
+		MaxTokenInterval: 30 * time.Millisecond,
+	})
+
+	auth := builderIDAuth("adaptive-429")
+	request, options := executorTestRequest()
+
+	if _, err := NewKiroExecutor(nil).Execute(t.Context(), auth, request, options); err == nil {
+		t.Fatal("first request expected 429 error")
+	}
+
+	// Second request must wait for the 2x adaptive pacing backoff (~60ms).
+	start := time.Now()
+	if _, err := NewKiroExecutor(nil).Execute(t.Context(), auth, request, options); err != nil {
+		t.Fatalf("second request failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < 50*time.Millisecond {
+		t.Fatalf("second request waited %v after 429, want >= 50ms adaptive backoff", elapsed)
+	}
+
+	// Third request after 200 OK returns to normal ~30ms pacing (not escalated 120ms).
+	start = time.Now()
+	if _, err := NewKiroExecutor(nil).Execute(t.Context(), auth, request, options); err != nil {
+		t.Fatalf("third request failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 55*time.Millisecond {
+		t.Fatalf("third request after success waited %v, want normal ~30ms pacing", elapsed)
+	}
+}
