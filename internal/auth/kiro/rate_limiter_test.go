@@ -221,7 +221,7 @@ func TestExpiredWaiterCancellationKeepsLaterImmediateGrantGap(t *testing.T) {
 	}
 }
 
-func TestRecordRateLimitEscalatesAndResetsOnSuccess(t *testing.T) {
+func TestRecordRateLimitEscalatesAndDecaysGraduallyOnSuccess(t *testing.T) {
 	limiter := newTestLimiter(20*time.Millisecond, 20*time.Millisecond, time.Hour)
 
 	if got := limiter.RecordRateLimit("cred", nil); got != 40*time.Millisecond {
@@ -239,14 +239,96 @@ func TestRecordRateLimitEscalatesAndResetsOnSuccess(t *testing.T) {
 		t.Fatalf("capped 429 backoff = %v, want 160ms", got)
 	}
 
+	// One or two successes must not wipe streak=3; it decays by 1 after 3 successes.
 	limiter.RecordSuccess("cred")
+	limiter.RecordSuccess("cred")
+	limiter.mu.Lock()
+	streak := limiter.states["cred"].rateLimitStreak
+	limiter.mu.Unlock()
+	if streak != 3 {
+		t.Fatalf("streak after 2 successes = %d, want 3", streak)
+	}
+
+	// 3rd success decays streak 3 -> 2; 6 more decay 2 -> 1 -> 0.
+	for i := 0; i < 7; i++ {
+		limiter.RecordSuccess("cred")
+	}
+	limiter.mu.Lock()
+	streak = limiter.states["cred"].rateLimitStreak
+	limiter.mu.Unlock()
+	if streak != 0 {
+		t.Fatalf("streak after 9 total successes = %d, want 0", streak)
+	}
+
 	retryAfter := 100 * time.Millisecond
 	if got := limiter.RecordRateLimit("cred", &retryAfter); got != 100*time.Millisecond {
-		t.Fatalf("post-success 429 with Retry-After = %v, want 100ms", got)
+		t.Fatalf("post-recovery 429 with Retry-After = %v, want 100ms", got)
 	}
-	limiter.RecordSuccess("cred")
-	if got := limiter.RecordRateLimit("cred", nil); got != 40*time.Millisecond {
-		t.Fatalf("post-success 429 without Retry-After = %v, want 40ms", got)
+	// Streak=1 widens base interval by 1.5x (20ms -> 30ms).
+	limiter.mu.Lock()
+	widened := limiter.calculateIntervalFor(limiter.states["cred"])
+	limiter.mu.Unlock()
+	if widened != 30*time.Millisecond {
+		t.Fatalf("widened interval at streak 1 = %v, want 30ms", widened)
+	}
+}
+
+func TestAcquireLimitsConcurrencyAndReleasesOnCancel(t *testing.T) {
+	limiter := NewRateLimiterWithConfig(RateLimiterConfig{
+		MinTokenInterval: time.Millisecond,
+		MaxTokenInterval: time.Millisecond,
+		MaxConcurrent:    2,
+	})
+	limiter.jitterPercent = 0
+
+	rel1, err := limiter.Acquire(context.Background(), "cred")
+	if err != nil {
+		t.Fatalf("first acquire: %v", err)
+	}
+	rel2, err := limiter.Acquire(context.Background(), "cred")
+	if err != nil {
+		t.Fatalf("second acquire: %v", err)
+	}
+
+	// Third caller must block until a slot is released.
+	thirdAcquired := make(chan func(), 1)
+	go func() {
+		rel, err := limiter.Acquire(context.Background(), "cred")
+		if err == nil {
+			thirdAcquired <- rel
+		}
+	}()
+
+	// Fourth caller with short timeout cancels cleanly while blocked.
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	if _, err := limiter.Acquire(ctx, "cred"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("fourth acquire = %v, want DeadlineExceeded", err)
+	}
+
+	select {
+	case <-thirdAcquired:
+		t.Fatal("third caller acquired slot while 2 were still in flight")
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	// Releasing twice must be idempotent and wake the third caller.
+	rel1()
+	rel1()
+	var rel3 func()
+	select {
+	case rel3 = <-thirdAcquired:
+	case <-time.After(time.Second):
+		t.Fatal("third caller did not acquire slot after release")
+	}
+	rel2()
+	rel3()
+
+	limiter.mu.Lock()
+	inFlight := limiter.states["cred"].inFlight
+	limiter.mu.Unlock()
+	if inFlight != 0 {
+		t.Fatalf("inFlight after all releases = %d, want 0", inFlight)
 	}
 }
 

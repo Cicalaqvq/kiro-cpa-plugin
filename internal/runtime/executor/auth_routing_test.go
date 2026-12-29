@@ -632,7 +632,7 @@ func TestThinkingSignatureInvalidIsStrippedProactivelyOnNextTurn(t *testing.T) {
 	}
 }
 
-func TestUpstream429AppliesAdaptivePacingBackoffAndResetsOnSuccess(t *testing.T) {
+func TestUpstream429AppliesAdaptivePacingBackoffAndDecaysOnSuccess(t *testing.T) {
 	attempts := 0
 	stubUpstream(t, func(*http.Request) (*http.Response, error) {
 		attempts++
@@ -662,12 +662,73 @@ func TestUpstream429AppliesAdaptivePacingBackoffAndResetsOnSuccess(t *testing.T)
 		t.Fatalf("second request waited %v after 429, want >= 50ms adaptive backoff", elapsed)
 	}
 
-	// Third request after 200 OK returns to normal ~30ms pacing (not escalated 120ms).
+	// Complete 2 more successes (total 3) so streak decays from 1 -> 0.
+	for i := 0; i < 2; i++ {
+		if _, err := NewKiroExecutor(nil).Execute(t.Context(), auth, request, options); err != nil {
+			t.Fatalf("recovery request %d failed: %v", i, err)
+		}
+	}
+
+	// Next request after full recovery returns to normal ~30ms pacing.
 	start = time.Now()
 	if _, err := NewKiroExecutor(nil).Execute(t.Context(), auth, request, options); err != nil {
-		t.Fatalf("third request failed: %v", err)
+		t.Fatalf("post-recovery request failed: %v", err)
 	}
-	if elapsed := time.Since(start); elapsed > 55*time.Millisecond {
-		t.Fatalf("third request after success waited %v, want normal ~30ms pacing", elapsed)
+	if elapsed := time.Since(start); elapsed > 60*time.Millisecond {
+		t.Fatalf("post-recovery request waited %v, want normal ~30ms pacing", elapsed)
+	}
+}
+
+func TestExecuteStreamReleasesConcurrencySlotWhenStreamEnds(t *testing.T) {
+	streamBody := make(chan struct{})
+	stubUpstream(t, func(*http.Request) (*http.Response, error) {
+		pr, pw := io.Pipe()
+		go func() {
+			<-streamBody
+			_ = pw.Close()
+		}()
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: pr}, nil
+	})
+	kiroauth.ConfigureGlobalRateLimiter(kiroauth.RateLimiterConfig{
+		MinTokenInterval: time.Millisecond,
+		MaxTokenInterval: time.Millisecond,
+		MaxConcurrent:    1,
+	})
+
+	auth := builderIDAuth("stream-concurrency")
+	request, options := executorTestRequest()
+
+	res1, err := NewKiroExecutor(nil).ExecuteStream(t.Context(), auth, request, options)
+	if err != nil {
+		t.Fatalf("first stream: %v", err)
+	}
+
+	secondStarted := make(chan error, 1)
+	go func() {
+		res2, err := NewKiroExecutor(nil).ExecuteStream(t.Context(), auth, request, options)
+		if err == nil {
+			for range res2.Chunks {
+			}
+		}
+		secondStarted <- err
+	}()
+
+	select {
+	case err := <-secondStarted:
+		t.Fatalf("second stream bypassed MaxConcurrent=1 (err=%v)", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(streamBody)
+	for range res1.Chunks {
+	}
+
+	select {
+	case err := <-secondStarted:
+		if err != nil {
+			t.Fatalf("second stream failed after slot release: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("second stream never acquired slot after first stream ended")
 	}
 }

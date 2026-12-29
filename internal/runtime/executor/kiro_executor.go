@@ -743,20 +743,22 @@ func isCoolingDisabled(auth *cliproxyauth.Auth) bool {
 // admitCredential applies the plugin-owned protection before a request goes
 // upstream: a credential the plugin has taken out of rotation is refused with
 // its remaining window so CPA can fail over at once, and one that is admitted
-// is paced to its next slot. The wait ends with the caller's context.
-func admitCredential(ctx context.Context, auth *cliproxyauth.Auth, tokenKey string) error {
+// acquires a concurrency slot and is paced to its next slot. The wait ends
+// with the caller's context.
+func admitCredential(ctx context.Context, auth *cliproxyauth.Auth, tokenKey string) (func(), error) {
 	if isCoolingDisabled(auth) {
-		return nil
+		return func() {}, nil
 	}
 	limiter := kiroauth.GetGlobalRateLimiter()
 	if reason, retryAfter, unavailable := limiter.TokenUnavailable(tokenKey); unavailable {
 		log.Warnf("kiro: token %s is out of rotation for %v (%s)", tokenKey, retryAfter, reason)
-		return statusErr{code: unavailableStatus(reason), msg: fmt.Sprintf("kiro: token unavailable for %v (%s)", retryAfter, reason), retryAfter: &retryAfter}
+		return nil, statusErr{code: unavailableStatus(reason), msg: fmt.Sprintf("kiro: token unavailable for %v (%s)", retryAfter, reason), retryAfter: &retryAfter}
 	}
-	if err := limiter.WaitForToken(ctx, tokenKey); err != nil {
-		return statusErr{code: 499, msg: "client canceled request"}
+	release, err := limiter.Acquire(ctx, tokenKey)
+	if err != nil {
+		return nil, statusErr{code: 499, msg: "client canceled request"}
 	}
-	return nil
+	return release, nil
 }
 
 // unavailableStatus picks the status a locally parked credential is refused
@@ -898,9 +900,11 @@ func (e *KiroExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req
 	// Admitted last: a request refused by the checks above never reaches Kiro
 	// and must not take the credential's pacing slot.
 	tokenKey := getTokenKey(auth)
-	if err := admitCredential(ctx, auth, tokenKey); err != nil {
+	release, err := admitCredential(ctx, auth, tokenKey)
+	if err != nil {
 		return resp, err
 	}
+	defer release()
 
 	return e.executeWithRetry(ctx, auth, req, opts, accessToken, profileArn, body, aliases, from, to, kiroModelID, tokenKey)
 }
@@ -1188,11 +1192,12 @@ func (e *KiroExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 	// Admitted last: a request refused by the checks above never reaches Kiro
 	// and must not take the credential's pacing slot.
 	tokenKey := getTokenKey(auth)
-	if err := admitCredential(ctx, auth, tokenKey); err != nil {
+	release, err := admitCredential(ctx, auth, tokenKey)
+	if err != nil {
 		return nil, err
 	}
 
-	streamKiro, errStreamKiro := e.executeStreamWithRetry(ctx, auth, req, opts, accessToken, profileArn, body, aliases, from, kiroModelID, tokenKey)
+	streamKiro, errStreamKiro := e.executeStreamWithRetry(ctx, auth, req, opts, accessToken, profileArn, body, aliases, from, kiroModelID, tokenKey, release)
 	if errStreamKiro != nil {
 		return nil, errStreamKiro
 	}
@@ -1202,7 +1207,13 @@ func (e *KiroExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 // executeStreamWithRetry is the streaming twin of executeWithRetry: same
 // endpoint resolution, retry and protection rules, but a 2xx hands the body to
 // a goroutine that feeds the returned channel.
-func (e *KiroExecutor) executeStreamWithRetry(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, accessToken, profileArn string, body []byte, aliases toolNameAliases, from sdktranslator.Format, kiroModelID, tokenKey string) (<-chan cliproxyexecutor.StreamChunk, error) {
+func (e *KiroExecutor) executeStreamWithRetry(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, accessToken, profileArn string, body []byte, aliases toolNameAliases, from sdktranslator.Format, kiroModelID, tokenKey string, release func()) (<-chan cliproxyexecutor.StreamChunk, error) {
+	streamStarted := false
+	defer func() {
+		if !streamStarted && release != nil {
+			release()
+		}
+	}()
 	maxRetries := 2
 	endpoint, err := kiroEndpointFor(auth)
 	if err != nil {
@@ -1403,8 +1414,12 @@ func (e *KiroExecutor) executeStreamWithRetry(ctx context.Context, auth *cliprox
 			credLabel, requestedModel, httpResp.StatusCode, time.Since(requestStarted).Round(time.Millisecond))
 
 		out := make(chan cliproxyexecutor.StreamChunk)
+		streamStarted = true
 
 		go func(resp *http.Response) {
+			if release != nil {
+				defer release()
+			}
 			defer close(out)
 			defer func() {
 				if r := recover(); r != nil {

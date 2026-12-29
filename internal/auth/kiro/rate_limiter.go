@@ -12,9 +12,11 @@ const (
 	DefaultMaxTokenInterval = 2 * time.Second
 	DefaultJitterPercent    = 0.3
 	DefaultSuspendCooldown  = 1 * time.Hour
+	DefaultMaxConcurrent    = 3
 
 	maxRateLimitStreak     = 3
 	maxRateLimitMultiplier = 1 << maxRateLimitStreak
+	successesToDecayStreak = 3
 )
 
 // Reasons a credential is taken out of rotation. The executor maps them to the
@@ -35,6 +37,7 @@ type RateLimiter struct {
 	maxTokenInterval time.Duration
 	jitterPercent    float64
 	suspendCooldown  time.Duration
+	maxConcurrent    int
 	rng              *rand.Rand
 }
 
@@ -42,11 +45,15 @@ type tokenState struct {
 	nextSlot          time.Time
 	cooldownUntil     time.Time
 	rateLimitStreak   int
+	successSinceLimit int
 	lastRateLimit     time.Time
 	unavailableUntil  time.Time
 	unavailableReason string
 	// pending holds the reservations of waiters still sleeping, in slot order.
 	pending []*reservation
+	// inFlight tracks active upstream requests for this credential and queued waiters.
+	inFlight        int
+	inFlightWaiters []chan struct{}
 }
 
 type reservation struct {
@@ -56,10 +63,12 @@ type reservation struct {
 }
 
 // RateLimiterConfig carries the plugin settings; zero fields keep the default.
+// A negative MaxConcurrent disables the per-credential concurrency cap.
 type RateLimiterConfig struct {
 	MinTokenInterval time.Duration
 	MaxTokenInterval time.Duration
 	SuspendCooldown  time.Duration
+	MaxConcurrent    int
 }
 
 // NewRateLimiter returns a limiter with the default configuration.
@@ -87,6 +96,7 @@ func (rl *RateLimiter) Configure(cfg RateLimiterConfig) {
 	rl.minTokenInterval = DefaultMinTokenInterval
 	rl.maxTokenInterval = DefaultMaxTokenInterval
 	rl.suspendCooldown = DefaultSuspendCooldown
+	rl.maxConcurrent = DefaultMaxConcurrent
 	if cfg.MinTokenInterval > 0 {
 		rl.minTokenInterval = cfg.MinTokenInterval
 	}
@@ -95,6 +105,11 @@ func (rl *RateLimiter) Configure(cfg RateLimiterConfig) {
 	}
 	if cfg.SuspendCooldown > 0 {
 		rl.suspendCooldown = cfg.SuspendCooldown
+	}
+	if cfg.MaxConcurrent > 0 {
+		rl.maxConcurrent = cfg.MaxConcurrent
+	} else if cfg.MaxConcurrent < 0 {
+		rl.maxConcurrent = 0
 	}
 }
 
@@ -117,6 +132,105 @@ func (rl *RateLimiter) calculateInterval() time.Duration {
 	return interval + jitter
 }
 
+// calculateIntervalFor widens the base pacing interval while the credential is
+// recovering from recent 429 responses (1.5x at streak 1, 2.0x at streak 2,
+// 2.5x at streak 3).
+func (rl *RateLimiter) calculateIntervalFor(state *tokenState) time.Duration {
+	interval := rl.calculateInterval()
+	if state != nil && state.rateLimitStreak > 0 {
+		multiplier := 1.0 + 0.5*float64(state.rateLimitStreak)
+		interval = time.Duration(float64(interval) * multiplier)
+	}
+	return interval
+}
+
+// Acquire acquires a per-credential concurrency slot and then waits for the
+// credential's next pacing slot. The caller must invoke the returned release
+// function once the upstream request finishes.
+func (rl *RateLimiter) Acquire(ctx context.Context, tokenKey string) (func(), error) {
+	release, err := rl.acquireConcurrencySlot(ctx, tokenKey)
+	if err != nil {
+		return nil, err
+	}
+	if err := rl.WaitForToken(ctx, tokenKey); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
+}
+
+func (rl *RateLimiter) acquireConcurrencySlot(ctx context.Context, tokenKey string) (func(), error) {
+	for {
+		rl.mu.Lock()
+		limit := rl.maxConcurrent
+		if limit <= 0 {
+			rl.mu.Unlock()
+			return func() {}, nil
+		}
+		state := rl.state(tokenKey)
+		if state.inFlight < limit {
+			state.inFlight++
+			rl.mu.Unlock()
+			var once sync.Once
+			return func() {
+				once.Do(func() {
+					rl.releaseConcurrencySlot(tokenKey)
+				})
+			}, nil
+		}
+		waiter := make(chan struct{})
+		state.inFlightWaiters = append(state.inFlightWaiters, waiter)
+		rl.mu.Unlock()
+
+		select {
+		case <-waiter:
+			continue
+		case <-ctx.Done():
+			rl.cancelConcurrencyWaiter(state, waiter)
+			return nil, ctx.Err()
+		}
+	}
+}
+
+func (rl *RateLimiter) releaseConcurrencySlot(tokenKey string) {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	state, ok := rl.states[tokenKey]
+	if !ok {
+		return
+	}
+	if state.inFlight > 0 {
+		state.inFlight--
+	}
+	rl.wakeNextConcurrencyWaiterLocked(state)
+}
+
+func (rl *RateLimiter) cancelConcurrencyWaiter(state *tokenState, waiter chan struct{}) {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	for i, ch := range state.inFlightWaiters {
+		if ch == waiter {
+			state.inFlightWaiters = append(state.inFlightWaiters[:i], state.inFlightWaiters[i+1:]...)
+			return
+		}
+	}
+	// Waiter was already popped and woken before ctx cancellation was handled;
+	// pass the wakeup to the next waiter so a free slot is never stranded.
+	rl.wakeNextConcurrencyWaiterLocked(state)
+}
+
+func (rl *RateLimiter) wakeNextConcurrencyWaiterLocked(state *tokenState) {
+	if rl.maxConcurrent > 0 && state.inFlight >= rl.maxConcurrent {
+		return
+	}
+	if len(state.inFlightWaiters) == 0 {
+		return
+	}
+	next := state.inFlightWaiters[0]
+	state.inFlightWaiters = state.inFlightWaiters[1:]
+	close(next)
+}
+
 // WaitForToken blocks until the credential's next request slot or until ctx
 // ends. The slot is reserved before sleeping, so concurrent callers on one
 // credential queue behind each other instead of waking together. A waiter
@@ -136,7 +250,7 @@ func (rl *RateLimiter) WaitForToken(ctx context.Context, tokenKey string) error 
 		if slot.Before(state.cooldownUntil) {
 			slot = state.cooldownUntil
 		}
-		state.nextSlot = slot.Add(rl.calculateInterval())
+		state.nextSlot = slot.Add(rl.calculateIntervalFor(state))
 		wait := time.Until(slot)
 		if wait <= 0 {
 			rl.mu.Unlock()
@@ -223,6 +337,7 @@ func (rl *RateLimiter) RecordRateLimit(tokenKey string, retryAfter *time.Duratio
 	if state.rateLimitStreak < maxRateLimitStreak {
 		state.rateLimitStreak++
 	}
+	state.successSinceLimit = 0
 	state.lastRateLimit = now
 
 	delay := base << state.rateLimitStreak
@@ -249,13 +364,26 @@ func (rl *RateLimiter) RecordRateLimit(tokenKey string, retryAfter *time.Duratio
 	return delay
 }
 
-// RecordSuccess clears the credential's consecutive 429 backoff streak.
+// RecordSuccess gradually decays the credential's 429 backoff streak so a
+// single concurrent 200 does not snap pacing back to full speed mid-throttle.
 func (rl *RateLimiter) RecordSuccess(tokenKey string) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
-	if state, ok := rl.states[tokenKey]; ok {
-		state.rateLimitStreak = 0
-		state.lastRateLimit = time.Time{}
+	state, ok := rl.states[tokenKey]
+	if !ok {
+		return
+	}
+	if state.rateLimitStreak <= 0 {
+		state.successSinceLimit = 0
+		return
+	}
+	state.successSinceLimit++
+	if state.successSinceLimit >= successesToDecayStreak {
+		state.rateLimitStreak--
+		state.successSinceLimit = 0
+		if state.rateLimitStreak == 0 {
+			state.lastRateLimit = time.Time{}
+		}
 	}
 }
 

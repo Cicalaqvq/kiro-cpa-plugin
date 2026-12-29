@@ -439,6 +439,9 @@ func mergePluginSettings(base, update pluginSettingsData) pluginSettingsData {
 	if update.SuspendCooldown != "" {
 		base.SuspendCooldown = update.SuspendCooldown
 	}
+	if update.MaxConcurrentRequests != 0 {
+		base.MaxConcurrentRequests = update.MaxConcurrentRequests
+	}
 	if update.LoginBaseURL != "" {
 		base.LoginBaseURL = update.LoginBaseURL
 	}
