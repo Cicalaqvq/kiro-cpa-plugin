@@ -135,37 +135,95 @@ type usageBreakdown struct {
 	FreeTrialInfo           *usageFreeTrial `json:"freeTrialInfo"`
 }
 
-// usageBonus covers both bonuses and overageCredits. Both arrays were empty on
-// every credential measured on 2026-09-05, so the field names inside an element
-// are NOT observed facts: several plausible spellings are accepted and the
-// element is still counted when none of them matches, so a granted credit shows
-// up as a row with an unknown amount instead of vanishing.
+// usageBonus covers both bonuses and overageCredits. Live Kiro responses use
+// the same usageLimit / currentUsage / displayName / bonusCode / status /
+// expiresAt shape as the other pools; fallback spellings are kept so legacy or
+// unobserved payloads still decode or remain visible with an unknown amount.
 type usageBonus struct {
-	Amount              *float64       `json:"amount"`
-	AmountWithPrecision *float64       `json:"amountWithPrecision"`
-	CreditAmount        *float64       `json:"creditAmount"`
-	Quantity            *float64       `json:"quantity"`
-	Value               *float64       `json:"value"`
-	RemainingAmount     *float64       `json:"remainingAmount"`
-	ExpiryDate          usageResetTime `json:"expiryDate"`
-	ExpiresAt           usageResetTime `json:"expiresAt"`
-	ExpirationDate      usageResetTime `json:"expirationDate"`
-	EndDate             usageResetTime `json:"endDate"`
-	Description         string         `json:"description"`
-	Name                string         `json:"name"`
+	BonusCode                 string         `json:"bonusCode"`
+	DisplayName               string         `json:"displayName"`
+	Description               string         `json:"description"`
+	Name                      string         `json:"name"`
+	Source                    string         `json:"source"`
+	Status                    string         `json:"status"`
+	CurrentUsage              *float64       `json:"currentUsage"`
+	CurrentUsageWithPrecision *float64       `json:"currentUsageWithPrecision"`
+	Used                      *float64       `json:"used"`
+	UsageLimit                *float64       `json:"usageLimit"`
+	UsageLimitWithPrecision   *float64       `json:"usageLimitWithPrecision"`
+	Total                     *float64       `json:"total"`
+	Limit                     *float64       `json:"limit"`
+	Amount                    *float64       `json:"amount"`
+	AmountWithPrecision       *float64       `json:"amountWithPrecision"`
+	CreditAmount              *float64       `json:"creditAmount"`
+	Quantity                  *float64       `json:"quantity"`
+	Value                     *float64       `json:"value"`
+	RemainingAmount           *float64       `json:"remainingAmount"`
+	Remaining                 *float64       `json:"remaining"`
+	RedeemedAt                usageResetTime `json:"redeemedAt"`
+	ExpiryDate                usageResetTime `json:"expiryDate"`
+	ExpiresAt                 usageResetTime `json:"expiresAt"`
+	ExpirationDate            usageResetTime `json:"expirationDate"`
+	EndDate                   usageResetTime `json:"endDate"`
 }
 
-// amount returns the first spelling AWS actually sent, and whether any did.
-func (bonus usageBonus) amount() (float64, bool) {
+// used returns the first consumed-usage spelling AWS sent, and whether any did.
+func (bonus usageBonus) used() (float64, bool) {
 	for _, candidate := range []*float64{
-		bonus.AmountWithPrecision, bonus.Amount, bonus.RemainingAmount,
-		bonus.CreditAmount, bonus.Quantity, bonus.Value,
+		bonus.CurrentUsageWithPrecision, bonus.CurrentUsage, bonus.Used,
 	} {
 		if candidate != nil {
 			return *candidate, true
 		}
 	}
 	return 0, false
+}
+
+// amount returns the first total/limit spelling AWS sent, and whether any did.
+func (bonus usageBonus) amount() (float64, bool) {
+	for _, candidate := range []*float64{
+		bonus.UsageLimitWithPrecision, bonus.UsageLimit,
+		bonus.AmountWithPrecision, bonus.Amount,
+		bonus.Total, bonus.Limit,
+		bonus.CreditAmount, bonus.Quantity, bonus.Value,
+	} {
+		if candidate != nil {
+			return *candidate, true
+		}
+	}
+	for _, candidate := range []*float64{bonus.RemainingAmount, bonus.Remaining} {
+		if candidate != nil {
+			if used, ok := bonus.used(); ok {
+				return *candidate + used, true
+			}
+			return *candidate, true
+		}
+	}
+	return 0, false
+}
+
+// isMetered reports whether the grant carries metered quota fields rather than
+// only a legacy lump-sum amount.
+func (bonus usageBonus) isMetered() bool {
+	return bonus.UsageLimitWithPrecision != nil || bonus.UsageLimit != nil ||
+		bonus.CurrentUsageWithPrecision != nil || bonus.CurrentUsage != nil ||
+		bonus.Total != nil || bonus.Limit != nil || bonus.Used != nil
+}
+
+// label returns the human-facing grant name when AWS sent one. Description is
+// intentionally omitted so anonymous grants stay grouped.
+func (bonus usageBonus) label() string {
+	for _, candidate := range []string{bonus.DisplayName, bonus.Name, bonus.Source, bonus.BonusCode} {
+		if trimmed := strings.TrimSpace(candidate); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+// status returns the trimmed grant status when AWS sent one.
+func (bonus usageBonus) status() string {
+	return strings.TrimSpace(bonus.Status)
 }
 
 // expiry returns the first expiry spelling AWS sent.
@@ -1116,6 +1174,30 @@ func creditPoolRows(item usageBreakdown, plan usageBucketView) []usageBucketView
 		if len(pool.items) == 0 {
 			continue
 		}
+		if bonusPoolSplit(pool.items) {
+			for _, entry := range pool.items {
+				limit, limitKnown := entry.amount()
+				used, usedKnown := entry.used()
+				hasShare := false
+				remaining := limit
+				percent := 0.0
+				if limitKnown && (usedKnown || entry.isMetered()) {
+					remaining = math.Max(0, limit-used)
+					if limit > 0 {
+						hasShare = true
+						percent = math.Max(0, math.Min(100, used/limit*100))
+					}
+				}
+				rows = append(rows, usageBucketView{
+					Kind: pool.kind, Name: entry.label(), NameKey: pool.nameKey,
+					HasShare: hasShare, AmountKnown: limitKnown,
+					Used: used, Limit: limit, Remaining: remaining, Percent: percent,
+					Grants: 1, Unit: plan.Unit, Currency: plan.Currency,
+					Expiry: entry.expiry(), StatusRaw: entry.status(),
+				})
+			}
+			continue
+		}
 		total, known := 0.0, false
 		expiry := ""
 		for _, entry := range pool.items {
@@ -1136,6 +1218,15 @@ func creditPoolRows(item usageBreakdown, plan usageBucketView) []usageBucketView
 		})
 	}
 	return rows
+}
+
+func bonusPoolSplit(items []usageBonus) bool {
+	for _, entry := range items {
+		if entry.isMetered() || entry.label() != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // sumUsageBonuses adds a bonus array. AWS returns these grants separately from

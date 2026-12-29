@@ -107,8 +107,8 @@ func fetchQuotaAccount(ctx context.Context, authIndex string) (usageAccountView,
 }
 
 // quotaFromUsage maps a usage view onto CPA's normalized quota. Each counted
-// pool with a limit becomes a meter; granted pools (bonuses, overage credits)
-// report no share of use, so they appear as figures only.
+// pool with a limit (plan, free trial, or metered bonus/overage credit) becomes
+// a meter; granted pools also report their remaining figures when known.
 func quotaFromUsage(account usageAccountView) quotaFetchResponse {
 	var response quotaFetchResponse
 	if account.Plan != "" || account.PlanType != "" {
@@ -134,11 +134,17 @@ func quotaFromUsage(account usageAccountView) quotaFetchResponse {
 				group.Buckets = append(group.Buckets, quotaMeter("Free trial", bucket, bucket.Expiry))
 			}
 		case usageKindBonus, usageKindOverageCredit:
-			if bucket.AmountKnown {
-				label := "Bonus credits"
+			label := strings.TrimSpace(bucket.Name)
+			if label == "" {
+				label = "Bonus credits"
 				if bucket.Kind == usageKindOverageCredit {
 					label = "Overage credits"
 				}
+			}
+			if bucket.HasShare && group != nil && bucket.Limit > 0 {
+				group.Buckets = append(group.Buckets, quotaMeter(label, bucket, bucket.Expiry))
+			}
+			if bucket.AmountKnown {
 				response.Summary = append(response.Summary, quotaNumber(fmt.Sprintf("%s_%d", bucket.Kind, index), label, bucket.Remaining, bucket.Unit))
 			}
 		}

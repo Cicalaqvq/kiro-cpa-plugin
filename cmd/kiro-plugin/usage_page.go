@@ -66,6 +66,7 @@ var usagePageTextPacks = map[string]usagePageText{
 		"value_manage":          "Organisation",
 		"trial_expired":         "expired",
 		"trial_active":          "active",
+		"trial_exhausted":       "exhausted",
 		"per_unit":              "per {unit}",
 		"col_quota":             "Credit pool",
 		"quota_plan":            "Plan credits",
@@ -168,6 +169,7 @@ var usagePageTextPacks = map[string]usagePageText{
 		"value_manage":          "Tổ chức quản lý",
 		"trial_expired":         "đã hết hạn",
 		"trial_active":          "đang chạy",
+		"trial_exhausted":       "đã dùng hết",
 		"per_unit":              "mỗi {unit}",
 		"col_quota":             "Loại credit",
 		"quota_plan":            "Credit của gói",
@@ -270,6 +272,7 @@ var usagePageTextPacks = map[string]usagePageText{
 		"value_manage":          "组织管理",
 		"trial_expired":         "已过期",
 		"trial_active":          "进行中",
+		"trial_exhausted":       "已用完",
 		"per_unit":              "每 {unit}",
 		"col_quota":             "额度池",
 		"quota_plan":            "套餐额度",
@@ -396,14 +399,18 @@ type usagePageTotals struct {
 	OverageCharges float64
 	// The granted pools are kept apart from the plan ceiling. Adding a trial
 	// allowance or a bonus grant into Limit would state a ceiling nobody has.
-	TrialUsed     float64
-	TrialLimit    float64
-	BonusTotal    float64
-	OverageCredit float64
-	Unit          string
-	Currency      string
-	MixedUnits    bool
-	HasFigures    bool
+	TrialUsed             float64
+	TrialLimit            float64
+	BonusUsed             float64
+	BonusHasShare         bool
+	BonusTotal            float64
+	OverageCreditUsed     float64
+	OverageCreditHasShare bool
+	OverageCredit         float64
+	Unit                  string
+	Currency              string
+	MixedUnits            bool
+	HasFigures            bool
 }
 
 type usagePageView struct {
@@ -435,9 +442,17 @@ func newUsageTotals(accounts []usageAccountView) usagePageTotals {
 				continue
 			case usageKindBonus:
 				totals.BonusTotal += bucket.Limit
+				if bucket.HasShare {
+					totals.BonusUsed += bucket.Used
+					totals.BonusHasShare = true
+				}
 				continue
 			case usageKindOverageCredit:
 				totals.OverageCredit += bucket.Limit
+				if bucket.HasShare {
+					totals.OverageCreditUsed += bucket.Used
+					totals.OverageCreditHasShare = true
+				}
 				continue
 			}
 			totals.HasFigures = true
@@ -589,6 +604,8 @@ func usagePageFuncs(text usagePageText) template.FuncMap {
 				return text.get("trial_expired")
 			case "ACTIVE", "IN_PROGRESS":
 				return text.get("trial_active")
+			case "EXHAUSTED":
+				return text.get("trial_exhausted")
 			default:
 				return status
 			}
@@ -630,12 +647,18 @@ func usagePageFuncs(text usagePageText) template.FuncMap {
 		"emailOff": func() template.HTML { return "<!--email_off-->" },
 		"emailOn":  func() template.HTML { return "<!--/email_off-->" },
 		// bucketName localises the pool rows this code creates and leaves the plan
-		// row named the way AWS named it.
+		// row named the way AWS named it. When a localised pool also carries an
+		// AWS grant name, both appear separated by a middle dot.
 		"bucketName": func(bucket usageBucketView) string {
-			if key := strings.TrimSpace(bucket.NameKey); key != "" {
+			key := strings.TrimSpace(bucket.NameKey)
+			name := strings.TrimSpace(bucket.Name)
+			if key != "" && name != "" {
+				return text.get(key) + " · " + name
+			}
+			if key != "" {
 				return text.get(key)
 			}
-			if name := strings.TrimSpace(bucket.Name); name != "" {
+			if name != "" {
 				return name
 			}
 			return text.get("quota_plan")

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -118,5 +119,37 @@ func TestQuotaFromUsageMapsEveryPool(t *testing.T) {
 	}
 	if money := quotaMoney("k", "l", 1, "credits"); money.Format != "number" || money.Currency != "" {
 		t.Fatalf("a non-ISO code was marked as currency: %+v", money)
+	}
+}
+
+func TestQuotaFromUsageMapsMeteredBonusPools(t *testing.T) {
+	quota := quotaFromUsage(usageAccountView{
+		Plan: "KIRO PRO", PlanType: "Q_DEVELOPER_STANDALONE_PRO",
+		Buckets: []usageBucketView{
+			{Kind: usageKindPlan, Name: "Credits", Used: 12.5, Limit: 1000, Remaining: 987.5, Reset: "2027-01-01T00:00:00Z", Unit: "INVOCATIONS", HasShare: true, AmountKnown: true},
+			{Kind: usageKindBonus, Name: "Kiro holiday credits", NameKey: "quota_bonus", Used: 77.72, Limit: 10000, Remaining: 9922.28, Expiry: "2027-02-01T00:00:00Z", Unit: "INVOCATIONS", HasShare: true, AmountKnown: true},
+			{Kind: usageKindBonus, Name: "Trial credits", NameKey: "quota_bonus", Used: 0, Limit: 500, Remaining: 500, Expiry: "2027-12-27T00:00:00Z", Unit: "INVOCATIONS", HasShare: true, AmountKnown: true},
+		},
+	})
+	if len(quota.Groups) != 1 || len(quota.Groups[0].Buckets) != 3 {
+		t.Fatalf("want plan + 2 metered bonus buckets, got %+v", quota.Groups)
+	}
+	holiday := quota.Groups[0].Buckets[1]
+	if holiday.Window != "Kiro holiday credits" || holiday.Description != "77.72 / 10000" || holiday.ResetTime != "2027-02-01T00:00:00Z" || math.Abs(holiday.RemainingFraction-0.992228) > 1e-9 {
+		t.Fatalf("holiday bonus meter = %+v", holiday)
+	}
+	trial := quota.Groups[0].Buckets[2]
+	if trial.Window != "Trial credits" || trial.Description != "0 / 500" || trial.ResetTime != "2027-12-27T00:00:00Z" || trial.RemainingFraction != 1 {
+		t.Fatalf("trial bonus meter = %+v", trial)
+	}
+	metrics := map[string]quotaMetric{}
+	for _, metric := range quota.Summary {
+		metrics[metric.Key] = metric
+	}
+	if m := metrics["bonus_1"]; m.Label != "Kiro holiday credits" || m.Value != 9922.28 {
+		t.Fatalf("bonus_1 summary = %+v", m)
+	}
+	if m := metrics["bonus_2"]; m.Label != "Trial credits" || m.Value != 500 {
+		t.Fatalf("bonus_2 summary = %+v", m)
 	}
 }

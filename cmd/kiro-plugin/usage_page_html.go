@@ -1047,8 +1047,8 @@ const usageViewHTML = `<div class="kiro-view" lang="{{.Options.Lang}}" data-text
       <dd class="figure{{if gt $totals.OverageCharges 0.0}} charged{{end}}"><span class="big">{{formatNumber $totals.OverageCharges}}</span>{{if $totals.Currency}} {{$totals.Currency}}{{end}}</dd>
       {{if or (gt $totals.TrialLimit 0.0) (gt $totals.BonusTotal 0.0) (gt $totals.OverageCredit 0.0)}}<dd class="extras">
         {{if gt $totals.TrialLimit 0.0}}<span>{{text "total_trial"}} <b>{{formatNumber $totals.TrialUsed}}</b> {{text "bucket_of"}} {{formatNumber $totals.TrialLimit}}</span>{{end}}
-        {{if gt $totals.BonusTotal 0.0}}<span>{{text "total_bonus"}} <b>{{formatNumber $totals.BonusTotal}}</b></span>{{end}}
-        {{if gt $totals.OverageCredit 0.0}}<span>{{text "total_overage_credit"}} <b>{{formatNumber $totals.OverageCredit}}</b></span>{{end}}
+        {{if gt $totals.BonusTotal 0.0}}<span>{{text "total_bonus"}} {{if $totals.BonusHasShare}}<b>{{formatNumber $totals.BonusUsed}}</b> {{text "bucket_of"}} {{formatNumber $totals.BonusTotal}}{{else}}<b>{{formatNumber $totals.BonusTotal}}</b>{{end}}</span>{{end}}
+        {{if gt $totals.OverageCredit 0.0}}<span>{{text "total_overage_credit"}} {{if $totals.OverageCreditHasShare}}<b>{{formatNumber $totals.OverageCreditUsed}}</b> {{text "bucket_of"}} {{formatNumber $totals.OverageCredit}}{{else}}<b>{{formatNumber $totals.OverageCredit}}</b>{{end}}</span>{{end}}
       </dd>{{end}}
     </div>
     <div class="total">

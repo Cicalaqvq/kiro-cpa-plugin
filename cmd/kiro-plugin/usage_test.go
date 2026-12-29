@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -2041,5 +2042,109 @@ func TestRefreshConsumesCachedIdentityAndSkipsReplacedAccounts(t *testing.T) {
 				t.Errorf("cached identity survived its first refresh: user=%q profile=%q plan=%q email=%q", next.AWSUserID, next.ProfileName, next.SubscriptionTitle, next.Email)
 			}
 		})
+	}
+}
+
+func TestUsageViewParsesMeteredKiroBonusGrants(t *testing.T) {
+	usage := &usageLimitsResponse{}
+	body := `{"subscriptionInfo":{"subscriptionTitle":"KIRO PRO","type":"Q_DEVELOPER_STANDALONE_PRO"},
+	"usageBreakdownList":[{"displayNamePlural":"Credits","resourceType":"CREDIT","unit":"INVOCATIONS","currency":"USD",
+	"currentUsageWithPrecision":12.5,"usageLimitWithPrecision":1000,
+	"nextDateReset":"2027-01-01T00:00:00Z",
+	"bonuses":[
+		{"bonusCode":"KIRO_HOLIDAY","displayName":"Kiro holiday credits","usageLimit":10000,"currentUsage":77.72,"status":"ACTIVE","expiresAt":"2027-02-01T00:00:00Z"},
+		{"bonusCode":"FIRST_UPGRADE_TRIAL","displayName":"Trial credits","usageLimit":500,"currentUsage":0,"status":"ACTIVE","expiresAt":"2027-12-27T00:00:00Z"}
+	]}]}`
+	if err := json.Unmarshal([]byte(body), usage); err != nil {
+		t.Fatal(err)
+	}
+	account := usageView("pro@example.com", usage, time.Date(2026, 12, 29, 6, 37, 0, 0, time.UTC))
+	if len(account.Buckets) != 3 {
+		t.Fatalf("want plan + 2 bonus rows, got %d: %+v", len(account.Buckets), account.Buckets)
+	}
+	plan, holiday, trialBonus := account.Buckets[0], account.Buckets[1], account.Buckets[2]
+	if plan.BonusTotal != 10500 {
+		t.Fatalf("plan bonus total = %v, want 10500", plan.BonusTotal)
+	}
+	if holiday.Kind != usageKindBonus || holiday.Name != "Kiro holiday credits" || holiday.NameKey != "quota_bonus" ||
+		!holiday.HasShare || !holiday.AmountKnown || holiday.Used != 77.72 || holiday.Limit != 10000 ||
+		math.Abs(holiday.Remaining-9922.28) > 1e-6 || math.Abs(holiday.Percent-0.7772) > 1e-6 ||
+		holiday.Expiry != "2027-02-01T00:00:00Z" || holiday.StatusRaw != "ACTIVE" {
+		t.Fatalf("holiday bonus row: %+v", holiday)
+	}
+	if trialBonus.Kind != usageKindBonus || trialBonus.Name != "Trial credits" || trialBonus.NameKey != "quota_bonus" ||
+		!trialBonus.HasShare || !trialBonus.AmountKnown || trialBonus.Used != 0 || trialBonus.Limit != 500 ||
+		trialBonus.Remaining != 500 || trialBonus.Percent != 0 ||
+		trialBonus.Expiry != "2027-12-27T00:00:00Z" || trialBonus.StatusRaw != "ACTIVE" {
+		t.Fatalf("trial bonus row: %+v", trialBonus)
+	}
+
+	// Precision fields, omitted zero currentUsage, and EXHAUSTED status must also decode cleanly.
+	extra := &usageLimitsResponse{}
+	extraBody := `{"usageBreakdownList":[{"displayNamePlural":"Credits","resourceType":"CREDIT","unit":"INVOCATIONS",
+	"usageLimitWithPrecision":100,"currentUsageWithPrecision":0,
+	"bonuses":[
+		{"bonusCode":"PRECISION","displayName":"Precision grant","usageLimitWithPrecision":200.5,"currentUsageWithPrecision":200.5,"status":"EXHAUSTED"},
+		{"bonusCode":"OMITTED_ZERO","displayName":"Fresh grant","usageLimit":500,"status":"ACTIVE"}
+	]}]}`
+	if err := json.Unmarshal([]byte(extraBody), extra); err != nil {
+		t.Fatal(err)
+	}
+	extraView := usageView("extra@example.com", extra, time.Date(2026, 12, 29, 6, 37, 0, 0, time.UTC))
+	if len(extraView.Buckets) != 3 {
+		t.Fatalf("want plan + 2 bonus rows, got %d: %+v", len(extraView.Buckets), extraView.Buckets)
+	}
+	if b := extraView.Buckets[1]; !b.HasShare || !b.AmountKnown || b.Used != 200.5 || b.Limit != 200.5 || b.Remaining != 0 || b.Percent != 100 || b.StatusRaw != "EXHAUSTED" {
+		t.Fatalf("precision/exhausted bonus row: %+v", b)
+	}
+	if b := extraView.Buckets[2]; !b.HasShare || !b.AmountKnown || b.Used != 0 || b.Limit != 500 || b.Remaining != 500 || b.Percent != 0 {
+		t.Fatalf("omitted-zero bonus row: %+v", b)
+	}
+
+	totals := newUsageTotals([]usageAccountView{account})
+	if totals.Limit != 1000 || totals.Used != 12.5 {
+		t.Fatalf("bonus pools must stay out of plan totals: %+v", totals)
+	}
+	if !totals.BonusHasShare || totals.BonusUsed != 77.72 || totals.BonusTotal != 10500 {
+		t.Fatalf("bonus fleet totals: %+v", totals)
+	}
+
+	zhPage, err := renderUsagePage(newUsagePageView([]usageAccountView{account, extraView}, usagePageOptions{Lang: usageLangZH}, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	zhHTML := string(zhPage)
+	for _, want := range []string{
+		"赠送额度 · Kiro holiday credits",
+		"赠送额度 · Trial credits",
+		"77.72", "/ 10000", "9922.28",
+		"/ 500", "500",
+		"<b>278.22</b> / 11200.5",
+		"已用完",
+	} {
+		if !strings.Contains(zhHTML, want) {
+			t.Fatalf("zh-CN page missing %q: %s", want, zhHTML)
+		}
+	}
+	if strings.Contains(zhHTML, "未报告数量") || strings.Contains(zhHTML, "!trial_") || strings.Contains(zhHTML, "!quota_") {
+		t.Fatalf("zh-CN page rendered fallback or unresolved key: %s", zhHTML)
+	}
+
+	enPage, err := renderUsagePage(newUsagePageView([]usageAccountView{account, extraView}, usagePageOptions{Lang: usageLangEN}, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	enHTML := string(enPage)
+	for _, want := range []string{
+		"Bonus credits · Kiro holiday credits",
+		"Bonus credits · Trial credits",
+		"exhausted",
+	} {
+		if !strings.Contains(enHTML, want) {
+			t.Fatalf("en page missing %q: %s", want, enHTML)
+		}
+	}
+	if strings.Contains(enHTML, "amount not reported") || strings.Contains(enHTML, "!trial_") || strings.Contains(enHTML, "!quota_") {
+		t.Fatalf("en page rendered fallback or unresolved key: %s", enHTML)
 	}
 }
